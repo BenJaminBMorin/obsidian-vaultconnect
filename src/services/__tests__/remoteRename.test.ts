@@ -21,8 +21,9 @@ function setup(localPaths: string[], excluded: string[] = []) {
     file.path = to;
     files.set(to, file);
   });
-  service.setRenameFileFn(rename);
-  return { service, files, rename, vault, ignored, api };
+  const trash = jest.fn(async (file: TFile) => { files.delete(file.path); });
+  service.setRenameFileFn(rename, trash);
+  return { service, files, rename, trash, vault, ignored, api };
 }
 
 describe('renames made elsewhere', () => {
@@ -50,17 +51,23 @@ describe('renames made elsewhere', () => {
     expect([...files.keys()].sort()).toEqual(['b.md', 'c.md']);
   });
 
-  it('never overwrites a local file or touches paths this device does not sync', async () => {
-    const { service, rename } = setup(['a.md', 'b.md', 'c.md'], ['private']);
+  it('never overwrites a local file or moves one out of an unsynced path', async () => {
+    const { service, rename } = setup(['a.md', 'b.md', 'private/c.md'], ['private']);
     service.setFileId('a.md', '1');
-    service.setFileId('c.md', '3');
 
-    await service.applyRemoteRenames([
-      { path: 'b.md', file_id: '1' },
-      { path: 'private/c.md', file_id: '3' },
-    ]);
-    expect(await service.applyRemoteRename('a.md', '.ans/a.md')).toBe(false);
+    await service.applyRemoteRenames([{ path: 'b.md', file_id: '1' }]);
+    expect(await service.applyRemoteRename('private/c.md', 'c.md')).toBe(false);
     expect(rename).not.toHaveBeenCalled();
+  });
+
+  it('leaves no stray copy when a note is moved somewhere this device does not sync', async () => {
+    const { service, files, trash } = setup(['a.md', 'c.md'], ['private']);
+
+    expect(await service.applyRemoteRename('a.md', 'private/a.md')).toBe(true);
+    expect(await service.applyRemoteRename('c.md', '.trash/c.md')).toBe(true);
+
+    expect([...files.keys()]).toEqual(['private/a.md']);
+    expect(trash).toHaveBeenCalledTimes(1);
   });
 
   it('does not download into an excluded folder, and clears it from the queue', async () => {

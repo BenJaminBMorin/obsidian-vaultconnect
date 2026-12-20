@@ -287,14 +287,19 @@ export class FileSyncService {
   private fileIds: Map<string, string> = new Map();
   private isExcludedFn: (path: string) => boolean = () => false;
   private renameFileFn: ((file: TFile, newPath: string) => Promise<void>) | null = null;
+  private trashFileFn?: (file: TFile) => Promise<void>;
 
   setExcludedFn(isExcluded: (path: string) => boolean): void {
     this.isExcludedFn = isExcluded;
   }
 
-  /** Pass app.fileManager.renameFile, so links to the file are updated too. */
-  setRenameFileFn(renameFile: (file: TFile, newPath: string) => Promise<void>): void {
+  /** How to move a file without touching any other file, and how to trash one recoverably. */
+  setRenameFileFn(
+    renameFile: (file: TFile, newPath: string) => Promise<void>,
+    trashFile: (file: TFile) => Promise<void>
+  ): void {
     this.renameFileFn = renameFile;
+    this.trashFileFn = trashFile;
   }
 
   setFileId(path: string, fileId: string | undefined): void {
@@ -312,20 +317,29 @@ export class FileSyncService {
   }
 
   /**
-   * Move a local file to where the server now has it. Returns false, changing nothing, when there is
-   * no local file to move, the target is taken, or either path is one this device does not sync.
+   * Move a local file to where the server now has it. A move into an excluded folder is followed too;
+   * one into another app's dot-folder trashes the local copy, since leaving it would upload it again.
+   * Returns false, changing nothing, when there is no local file to move, the target is taken, or the
+   * old path is one this device does not sync.
    */
   async applyRemoteRename(oldPath: string, newPath: string): Promise<boolean> {
     const skipped = (p: string) => isIgnoredPath(p) || this.isExcludedFn(p);
-    if (!this.renameFileFn || oldPath === newPath || skipped(oldPath) || skipped(newPath)) return false;
+    if (!this.renameFileFn || !this.trashFileFn || oldPath === newPath || skipped(oldPath)) return false;
 
     const file = this.vault.getAbstractFileByPath(oldPath);
-    if (!(file instanceof TFile) || this.vault.getAbstractFileByPath(newPath)) return false;
+    const trash = isIgnoredPath(newPath);
+    if (!(file instanceof TFile) || (!trash && this.vault.getAbstractFileByPath(newPath))) return false;
 
     // Ignore both ends, or the rename would be sent back to the server.
     this.ignorePathFn?.(oldPath);
     this.ignorePathFn?.(newPath);
     try {
+      if (trash) {
+        await this.trashFileFn(file);
+        this.fileIds.delete(oldPath);
+        this.clearSyncState(oldPath);
+        return true;
+      }
       for (const folder of this.getParentFolders(newPath)) {
         if (!this.vault.getAbstractFileByPath(folder)) {
           await this.vault.createFolder(folder);

@@ -228,7 +228,12 @@ export default class VaultSyncPlugin extends Plugin {
 		// what files we should have).
 		this.syncService.setDeviceId(this.settings.deviceId);
 
-		this.fileSyncService.setRenameFileFn((file, newPath) => this.app.fileManager.renameFile(file, newPath));
+		// vault.rename, not fileManager.renameFile: the device that renamed already rewrote and uploaded
+		// its links, and rewriting our possibly older copies here could overwrite those on the server.
+		this.fileSyncService.setRenameFileFn(
+			(file, newPath) => this.app.vault.rename(file, newPath),
+			(file) => this.app.fileManager.trashFile(file)
+		);
 
 		// Initialize initial sync service
 		this.initialSyncService = new InitialSyncService(
