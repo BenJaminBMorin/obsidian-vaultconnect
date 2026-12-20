@@ -4,6 +4,7 @@ import { EventBus } from '../core/EventBus';
 import { StorageManager } from '../core/StorageManager';
 import { QueuedOperation } from './SyncQueueService';
 import { LargeFileService } from './LargeFileService';
+import { isIgnoredPath } from '../utils/helpers';
 
 /**
  * File sync status
@@ -156,7 +157,7 @@ export class FileSyncService {
 
       const pendingDownloads = await this.storage.get<string[]>('pendingDownloads');
       if (pendingDownloads) {
-        this.pendingDownloads = new Set(pendingDownloads);
+        this.pendingDownloads = new Set(pendingDownloads.filter(p => !isIgnoredPath(p)));
       }
 
       console.debug(`Loaded sync state: ${this.lastSyncTimestamps.size} timestamps, ${this.fileHashes.size} hashes, ${this.readOnlyFiles.size} read-only files, ${this.locallyDeletedFiles.size} locally deleted files, ${this.pendingDownloads.size} pending downloads`);
@@ -206,7 +207,7 @@ export class FileSyncService {
    * successfully downloaded. Survives restarts.
    */
   addPendingDownload(path: string): void {
-    if (!this.pendingDownloads.has(path)) {
+    if (!isIgnoredPath(path) && !this.pendingDownloads.has(path)) {
       this.pendingDownloads.add(path);
       void this.saveSyncState();
     }
@@ -221,7 +222,7 @@ export class FileSyncService {
   addPendingDownloads(paths: Iterable<string>): void {
     let added = false;
     for (const path of paths) {
-      if (!this.pendingDownloads.has(path)) {
+      if (!isIgnoredPath(path) && !this.pendingDownloads.has(path)) {
         this.pendingDownloads.add(path);
         added = true;
       }
@@ -284,6 +285,10 @@ export class FileSyncService {
   async uploadFile(file: TFile, forceCreate: boolean = false, skipSaveState: boolean = false): Promise<FileSyncResult> {
     if (!this.vaultId) {
       throw new Error('Vault not initialized');
+    }
+
+    if (isIgnoredPath(file.path)) {
+      return { success: true, path: file.path, operation: 'upload', timestamp: Date.now(), skipped: true };
     }
 
     // Check if file is read-only (cross-tenant with read permission)
@@ -505,6 +510,10 @@ export class FileSyncService {
   async downloadFile(filePath: string): Promise<FileSyncResult> {
     if (!this.vaultId) {
       throw new Error('Vault not initialized');
+    }
+
+    if (isIgnoredPath(filePath)) {
+      return { success: true, path: filePath, operation: 'download', timestamp: Date.now(), skipped: true };
     }
 
     try {
@@ -826,6 +835,10 @@ export class FileSyncService {
   async deleteFile(filePath: string): Promise<FileSyncResult> {
     if (!this.vaultId) {
       throw new Error('Vault not initialized');
+    }
+
+    if (isIgnoredPath(filePath)) {
+      return { success: true, path: filePath, operation: 'delete', timestamp: Date.now(), skipped: true };
     }
 
     try {

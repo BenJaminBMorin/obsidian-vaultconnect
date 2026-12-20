@@ -224,3 +224,13 @@ export function isOnline(): boolean {
 export function generateId(): string {
   return `${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
 }
+
+/**
+ * Folders that belong to another app and only travel through VaultSync.
+ * The plugin never downloads, uploads, renames or deletes anything inside them.
+ */
+export const IGNORED_ROOT_FOLDERS = ['.ans'];
+
+export function isIgnoredPath(path: string): boolean {
+  return IGNORED_ROOT_FOLDERS.some(folder => path === folder || path.startsWith(folder + '/'));
+}

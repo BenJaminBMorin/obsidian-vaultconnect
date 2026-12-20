@@ -1,4 +1,5 @@
 import { Plugin, Notice, TFile, TAbstractFile, Menu } from 'obsidian';
+import { isIgnoredPath } from './src/utils/helpers';
 import { io, Socket } from 'socket.io-client';
 import { SyncService, SyncMode } from './src/services/SyncService';
 import { FileSyncService } from './src/services/FileSyncService';
@@ -1056,6 +1057,11 @@ export default class VaultSyncPlugin extends Plugin {
 
 		try {
 			const { file_path, operation, device_id, old_path } = data;
+
+			// Another app's folder. A rename into or out of it still has one side to apply.
+			if (isIgnoredPath(file_path) && (!old_path || isIgnoredPath(old_path))) {
+				return;
+			}
 
 			// Skip if change is from this device
 			if (device_id === this.settings.deviceId) {
