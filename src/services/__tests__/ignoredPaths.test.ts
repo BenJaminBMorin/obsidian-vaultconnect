@@ -5,7 +5,11 @@ import { isIgnoredPath } from '../../utils/helpers';
 describe('.ans/ is left alone', () => {
   it('matches the folder and its contents only', () => {
     expect(['.ans', '.ans/ink/a.bin', '.ans/documents/x.json'].every(isIgnoredPath)).toBe(true);
-    expect(['.answers.md', 'notes/a.ans', 'ans/x', '.trash/x'].some(isIgnoredPath)).toBe(false);
+    expect(['.answers.md', 'notes/a.ans', 'ans/x', '.gitignore', 'notes/.ans/x'].some(isIgnoredPath)).toBe(false);
+  });
+
+  it('matches any capitalisation and every other root dot-folder', () => {
+    expect(['.ANS/x', '.Ans', '.trash/x', '.obsidian/app.json', '.git/HEAD', '/.ans/x'].every(isIgnoredPath)).toBe(true);
   });
 
   it('drops those paths from server lists and the inventory delta', async () => {
@@ -26,7 +30,7 @@ describe('.ans/ is left alone', () => {
   it('never transfers or queues them', async () => {
     const api = { getFileByPath: jest.fn(), deleteFile: jest.fn() };
     const service = Object.create(FileSyncService.prototype);
-    Object.assign(service, { vaultId: 'v', apiClient: api, pendingDownloads: new Set(), saveSyncState: jest.fn() });
+    Object.assign(service, { vaultId: 'v', apiClient: api, pendingDownloads: new Set(), saveSyncState: jest.fn(), isExcludedFn: () => false });
 
     expect((await service.downloadFile('.ans/ink/a')).skipped).toBe(true);
     expect((await service.deleteFile('.ans/ink/a')).skipped).toBe(true);

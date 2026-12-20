@@ -102,6 +102,13 @@ export class SelectiveSyncService {
   }
 
   /**
+   * Whether the user excluded this path. Used by downloads, which have no TFile yet.
+   */
+  isExcluded(path: string): boolean {
+    return this.isPathExcluded(path);
+  }
+
+  /**
    * Check if a path is explicitly excluded
    */
   private isPathExcluded(path: string): boolean {

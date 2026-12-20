@@ -226,11 +226,16 @@ export function generateId(): string {
 }
 
 /**
- * Folders that belong to another app and only travel through VaultSync.
- * The plugin never downloads, uploads, renames or deletes anything inside them.
+ * Dot-folders at the vault root belong to other tools (`.ans/`, `.git/`, `.trash/`) or to Obsidian
+ * itself. Obsidian does not index them, so the plugin cannot tell what is in them locally and must
+ * never download, upload, delete or rename anything inside. Matching ignores case, as Apple file
+ * systems do.
  */
-export const IGNORED_ROOT_FOLDERS = ['.ans'];
+const IGNORED_ROOT_ENTRIES = ['.ans', '.trash', '.obsidian'];
 
 export function isIgnoredPath(path: string): boolean {
-  return IGNORED_ROOT_FOLDERS.some(folder => path === folder || path.startsWith(folder + '/'));
+  const [first, ...rest] = path.replace(/^\/+/, '').split('/');
+  if (!first.startsWith('.')) return false;
+  // A lone name such as `.gitignore` is a file, not a folder.
+  return rest.length > 0 || IGNORED_ROOT_ENTRIES.includes(first.toLowerCase());
 }

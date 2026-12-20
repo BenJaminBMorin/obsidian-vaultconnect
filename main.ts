@@ -228,6 +228,8 @@ export default class VaultSyncPlugin extends Plugin {
 		// what files we should have).
 		this.syncService.setDeviceId(this.settings.deviceId);
 
+		this.fileSyncService.setRenameFileFn((file, newPath) => this.app.fileManager.renameFile(file, newPath));
+
 		// Initialize initial sync service
 		this.initialSyncService = new InitialSyncService(
 			this.app,
@@ -1101,24 +1103,13 @@ export default class VaultSyncPlugin extends Plugin {
 
 			// Handle rename operation
 			if (operation === 'rename' && old_path) {
-				const oldFile = this.app.vault.getAbstractFileByPath(old_path);
-				if (oldFile instanceof TFile) {
-					logger.debug(`[VaultConnect] Renaming file: ${old_path} -> ${file_path}`);
-					await this.app.vault.rename(oldFile, file_path);
-
-					// Batch notification for rename
-					this.batchNotification('rename', `${old_path} → ${file_path}`);
-
-					// Update sync state with new path
-					if (this.fileSyncService) {
-						await this.fileSyncService.handleFileRename(old_path, file_path);
-					}
-				} else {
-					// Old file doesn't exist locally, treat as create
-					logger.debug(`[VaultConnect] Old file not found, treating rename as create: ${file_path}`);
-					if (this.fileSyncService) {
+				if (this.fileSyncService) {
+					if (await this.fileSyncService.applyRemoteRename(old_path, file_path)) {
+						this.batchNotification('rename', `${old_path} → ${file_path}`);
+					} else if (!this.app.vault.getAbstractFileByPath(file_path)) {
+						// Nothing to move here, treat as create
 						const result = await this.fileSyncService.downloadFile(file_path);
-						if (result.success) {
+						if (result.success && !result.skipped) {
 							this.batchNotification('create', file_path);
 						}
 					}
@@ -1206,6 +1197,7 @@ export default class VaultSyncPlugin extends Plugin {
 
 	handleConflict(data: ConflictEventData) {
 		const { file_path } = data;
+		if (isIgnoredPath(file_path)) return;
 		new Notice(`Conflict detected in ${file_path}. Please resolve manually.`, 10000);
 		// TODO: Implement conflict resolution UI
 	}

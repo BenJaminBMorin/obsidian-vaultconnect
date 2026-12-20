@@ -160,6 +160,11 @@ export class FileSyncService {
         this.pendingDownloads = new Set(pendingDownloads.filter(p => !isIgnoredPath(p)));
       }
 
+      const fileIds = await this.storage.get<Record<string, string>>('fileIds');
+      if (fileIds) {
+        this.fileIds = new Map(Object.entries(fileIds));
+      }
+
       console.debug(`Loaded sync state: ${this.lastSyncTimestamps.size} timestamps, ${this.fileHashes.size} hashes, ${this.readOnlyFiles.size} read-only files, ${this.locallyDeletedFiles.size} locally deleted files, ${this.pendingDownloads.size} pending downloads`);
     } catch (error) {
       console.error('Failed to load sync state:', error);
@@ -191,6 +196,8 @@ export class FileSyncService {
         'locallyDeletedFiles',
         Array.from(this.locallyDeletedFiles)
       );
+
+      await this.storage.set('fileIds', Object.fromEntries(this.fileIds));
 
       await this.storage.set(
         'pendingDownloads',
@@ -274,6 +281,101 @@ export class FileSyncService {
       binary += String.fromCharCode(bytes[i]);
     }
     return window.btoa(binary);
+  }
+
+  /** path -> server file_id, so a rename made elsewhere can be told from a delete plus a create. */
+  private fileIds: Map<string, string> = new Map();
+  private isExcludedFn: (path: string) => boolean = () => false;
+  private renameFileFn: ((file: TFile, newPath: string) => Promise<void>) | null = null;
+
+  setExcludedFn(isExcluded: (path: string) => boolean): void {
+    this.isExcludedFn = isExcluded;
+  }
+
+  /** Pass app.fileManager.renameFile, so links to the file are updated too. */
+  setRenameFileFn(renameFile: (file: TFile, newPath: string) => Promise<void>): void {
+    this.renameFileFn = renameFile;
+  }
+
+  setFileId(path: string, fileId: string | undefined): void {
+    if (!fileId) return;
+    // A file has one path: drop any older one.
+    for (const [other, id] of this.fileIds) {
+      if (id === fileId && other !== path) this.fileIds.delete(other);
+    }
+    this.fileIds.set(path, fileId);
+  }
+
+  private getParentFolders(path: string): string[] {
+    const parts = path.split('/').slice(0, -1);
+    return parts.map((_, i) => parts.slice(0, i + 1).join('/'));
+  }
+
+  /**
+   * Move a local file to where the server now has it. Returns false, changing nothing, when there is
+   * no local file to move, the target is taken, or either path is one this device does not sync.
+   */
+  async applyRemoteRename(oldPath: string, newPath: string): Promise<boolean> {
+    const skipped = (p: string) => isIgnoredPath(p) || this.isExcludedFn(p);
+    if (!this.renameFileFn || oldPath === newPath || skipped(oldPath) || skipped(newPath)) return false;
+
+    const file = this.vault.getAbstractFileByPath(oldPath);
+    if (!(file instanceof TFile) || this.vault.getAbstractFileByPath(newPath)) return false;
+
+    // Ignore both ends, or the rename would be sent back to the server.
+    this.ignorePathFn?.(oldPath);
+    this.ignorePathFn?.(newPath);
+    try {
+      for (const folder of this.getParentFolders(newPath)) {
+        if (!this.vault.getAbstractFileByPath(folder)) {
+          await this.vault.createFolder(folder);
+        }
+      }
+      await this.renameFileFn(file, newPath);
+      await this.handleFileRename(oldPath, newPath);
+      return true;
+    } catch (error) {
+      console.warn(`[FileSyncService] Could not rename ${oldPath} to ${newPath}:`, error);
+      return false;
+    } finally {
+      const unignore = this.unignorePathFn;
+      if (unignore) {
+        setTimeout(() => {
+          unignore(oldPath);
+          unignore(newPath);
+        }, 500);
+      }
+    }
+  }
+
+  /**
+   * Apply renames found in a server listing (a known file_id at a new path), then learn the ids of
+   * the files that exist here. Run before comparing local and remote paths.
+   */
+  async applyRemoteRenames(remoteFiles: Array<{ path: string; file_id?: string }>): Promise<number> {
+    let renamed = 0;
+    let progressed = true;
+    // Repeat so that chains (B moved away, then A moved to B) resolve.
+    while (progressed) {
+      progressed = false;
+      const pathById = new Map(Array.from(this.fileIds, ([path, id]) => [id, path]));
+      for (const remote of remoteFiles) {
+        const oldPath = remote.file_id ? pathById.get(remote.file_id) : undefined;
+        if (oldPath && (await this.applyRemoteRename(oldPath, remote.path))) {
+          this.setFileId(remote.path, remote.file_id);
+          renamed++;
+          progressed = true;
+        }
+      }
+    }
+
+    for (const remote of remoteFiles) {
+      if (this.vault.getAbstractFileByPath(remote.path) instanceof TFile) {
+        this.setFileId(remote.path, remote.file_id);
+      }
+    }
+    await this.saveSyncState();
+    return renamed;
   }
 
   /**
@@ -391,10 +493,11 @@ export class FileSyncService {
 
       if (forceCreate) {
         // Skip existence check and create new file directly (for initial sync performance)
-        await this.apiClient.createFile(this.vaultId, {
+        const created = await this.apiClient.createFile(this.vaultId, {
           path: file.path,
           content
         });
+        this.setFileId(file.path, created?.file_id);
 
         result = {
           success: true,
@@ -411,6 +514,7 @@ export class FileSyncService {
           // Update existing file
           const remoteFile = await this.apiClient.getFileByPath(this.vaultId, file.path);
           await this.apiClient.updateFile(this.vaultId, remoteFile.file_id, { content });
+          this.setFileId(file.path, remoteFile.file_id);
 
           result = {
             success: true,
@@ -421,10 +525,11 @@ export class FileSyncService {
           };
         } else {
           // Create new file
-          await this.apiClient.createFile(this.vaultId, {
+          const created = await this.apiClient.createFile(this.vaultId, {
             path: file.path,
             content
           });
+          this.setFileId(file.path, created?.file_id);
 
           result = {
             success: true,
@@ -512,7 +617,8 @@ export class FileSyncService {
       throw new Error('Vault not initialized');
     }
 
-    if (isIgnoredPath(filePath)) {
+    if (isIgnoredPath(filePath) || this.isExcludedFn(filePath)) {
+      this.removePendingDownload(filePath);
       return { success: true, path: filePath, operation: 'download', timestamp: Date.now(), skipped: true };
     }
 
@@ -522,6 +628,8 @@ export class FileSyncService {
 
       // Get file from remote
       const remoteFile = await this.apiClient.getFileByPath(this.vaultId, filePath);
+
+      this.setFileId(filePath, remoteFile.file_id);
 
       // Check if local file exists
       const localFile = this.vault.getAbstractFileByPath(filePath);
@@ -1185,6 +1293,12 @@ export class FileSyncService {
       this.syncStatus.set(newPath, status);
     }
 
+    const fileId = this.fileIds.get(oldPath);
+    this.fileIds.delete(oldPath);
+    this.setFileId(newPath, fileId);
+    this.locallyDeletedFiles.delete(newPath);
+    this.pendingDownloads.delete(oldPath);
+
     // Remove old path from sync state
     this.fileHashes.delete(oldPath);
     this.lastSyncTimestamps.delete(oldPath);
@@ -1237,6 +1351,12 @@ export class FileSyncService {
         this.lastSyncTimestamps.delete(path);
         this.syncStatus.delete(path);
         pruned++;
+      }
+    }
+
+    for (const path of this.fileIds.keys()) {
+      if (!existingPaths.has(path)) {
+        this.fileIds.delete(path);
       }
     }
 
