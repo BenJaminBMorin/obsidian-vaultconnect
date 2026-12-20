@@ -226,6 +226,12 @@ var init_SelectiveSyncService = __esm({
         return true;
       }
       /**
+       * Whether the user excluded this path. Used by downloads, which have no TFile yet.
+       */
+      isExcluded(path) {
+        return this.isPathExcluded(path);
+      }
+      /**
        * Check if a path is explicitly excluded
        */
       isPathExcluded(path) {
@@ -1945,6 +1951,85 @@ __export(main_exports, {
 });
 module.exports = __toCommonJS(main_exports);
 var import_obsidian22 = require("obsidian");
+
+// src/utils/helpers.ts
+function getBackoffDelay(attempt, baseDelay = 1e3) {
+  return Math.min(baseDelay * Math.pow(2, attempt), 3e4);
+}
+function formatRelativeTime(date) {
+  const now = /* @__PURE__ */ new Date();
+  const diffMs = now.getTime() - date.getTime();
+  const diffSecs = Math.floor(diffMs / 1e3);
+  const diffMins = Math.floor(diffSecs / 60);
+  const diffHours = Math.floor(diffMins / 60);
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffSecs < 60)
+    return "Just now";
+  if (diffMins < 60)
+    return `${diffMins} minute${diffMins > 1 ? "s" : ""} ago`;
+  if (diffHours < 24)
+    return `${diffHours} hour${diffHours > 1 ? "s" : ""} ago`;
+  if (diffDays < 7)
+    return `${diffDays} day${diffDays > 1 ? "s" : ""} ago`;
+  return date.toLocaleDateString();
+}
+function parseErrorMessage(error) {
+  if (typeof error === "string")
+    return error;
+  if (error instanceof Error)
+    return error.message;
+  if (error && typeof error === "object" && "message" in error) {
+    const msg = error.message;
+    if (typeof msg === "string")
+      return msg;
+  }
+  if (error && typeof error === "object" && "error" in error) {
+    const nestedError = error.error;
+    if (nestedError && typeof nestedError === "object" && "message" in nestedError) {
+      const msg = nestedError.message;
+      if (typeof msg === "string")
+        return msg;
+    }
+  }
+  return "An unknown error occurred";
+}
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function isNonRetryableClientError(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  const httpStatusMatch = message.match(/HTTP\s+(\d{3})/);
+  if (httpStatusMatch) {
+    const status = parseInt(httpStatusMatch[1], 10);
+    return status >= 400 && status < 500 && status !== 429;
+  }
+  return false;
+}
+async function retryWithBackoff(fn, maxAttempts = 3, baseDelay = 1e3) {
+  let lastError;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (isNonRetryableClientError(error)) {
+        throw error;
+      }
+      if (attempt < maxAttempts - 1) {
+        const delay = getBackoffDelay(attempt, baseDelay);
+        await sleep(delay);
+      }
+    }
+  }
+  throw lastError;
+}
+var IGNORED_ROOT_ENTRIES = [".ans", ".trash", ".obsidian"];
+function isIgnoredPath(path) {
+  const [first, ...rest] = path.replace(/^\/+/, "").split("/");
+  if (!first.startsWith("."))
+    return false;
+  return rest.length > 0 || IGNORED_ROOT_ENTRIES.includes(first.toLowerCase());
+}
 
 // node_modules/engine.io-parser/build/esm/commons.js
 var PACKET_TYPES = /* @__PURE__ */ Object.create(null);
@@ -5439,6 +5524,8 @@ var FileWatcherService = class {
   handleRename(file, oldPath) {
     if (!this.isWatching)
       return;
+    if (this.isPathIgnored(oldPath) && this.isPathIgnored(file.path))
+      return;
     if (file instanceof import_obsidian.TFile && this.shouldSyncFile(file)) {
       this.debounceFileChange(file, "rename", oldPath);
     }
@@ -5869,6 +5956,10 @@ var FileSyncService = class {
     // Cross-tenant vault info
     this.isCrossTenant = false;
     this.vaultPermission = "admin";
+    /** path -> server file_id, so a rename made elsewhere can be told from a delete plus a create. */
+    this.fileIds = /* @__PURE__ */ new Map();
+    this.isExcludedFn = () => false;
+    this.renameFileFn = null;
     this.vault = vault;
     this.apiClient = apiClient;
     this.eventBus = eventBus;
@@ -5919,7 +6010,11 @@ var FileSyncService = class {
       }
       const pendingDownloads = await this.storage.get("pendingDownloads");
       if (pendingDownloads) {
-        this.pendingDownloads = new Set(pendingDownloads);
+        this.pendingDownloads = new Set(pendingDownloads.filter((p) => !isIgnoredPath(p)));
+      }
+      const fileIds = await this.storage.get("fileIds");
+      if (fileIds) {
+        this.fileIds = new Map(Object.entries(fileIds));
       }
       console.debug(`Loaded sync state: ${this.lastSyncTimestamps.size} timestamps, ${this.fileHashes.size} hashes, ${this.readOnlyFiles.size} read-only files, ${this.locallyDeletedFiles.size} locally deleted files, ${this.pendingDownloads.size} pending downloads`);
     } catch (error) {
@@ -5948,6 +6043,7 @@ var FileSyncService = class {
         "locallyDeletedFiles",
         Array.from(this.locallyDeletedFiles)
       );
+      await this.storage.set("fileIds", Object.fromEntries(this.fileIds));
       await this.storage.set(
         "pendingDownloads",
         Array.from(this.pendingDownloads)
@@ -5962,7 +6058,7 @@ var FileSyncService = class {
    * successfully downloaded. Survives restarts.
    */
   addPendingDownload(path) {
-    if (!this.pendingDownloads.has(path)) {
+    if (!isIgnoredPath(path) && !this.pendingDownloads.has(path)) {
       this.pendingDownloads.add(path);
       void this.saveSyncState();
     }
@@ -5976,7 +6072,7 @@ var FileSyncService = class {
   addPendingDownloads(paths) {
     let added = false;
     for (const path of paths) {
-      if (!this.pendingDownloads.has(path)) {
+      if (!isIgnoredPath(path) && !this.pendingDownloads.has(path)) {
         this.pendingDownloads.add(path);
         added = true;
       }
@@ -6023,6 +6119,99 @@ var FileSyncService = class {
     }
     return window.btoa(binary);
   }
+  setExcludedFn(isExcluded) {
+    this.isExcludedFn = isExcluded;
+  }
+  /** How to move a file without touching any other file, and how to trash one recoverably. */
+  setRenameFileFn(renameFile, trashFile) {
+    this.renameFileFn = renameFile;
+    this.trashFileFn = trashFile;
+  }
+  setFileId(path, fileId) {
+    if (!fileId)
+      return;
+    for (const [other, id] of this.fileIds) {
+      if (id === fileId && other !== path)
+        this.fileIds.delete(other);
+    }
+    this.fileIds.set(path, fileId);
+  }
+  getParentFolders(path) {
+    const parts2 = path.split("/").slice(0, -1);
+    return parts2.map((_, i) => parts2.slice(0, i + 1).join("/"));
+  }
+  /**
+   * Move a local file to where the server now has it. A move into an excluded folder is followed too;
+   * one into another app's dot-folder trashes the local copy, since leaving it would upload it again.
+   * Returns false, changing nothing, when there is no local file to move, the target is taken, or the
+   * old path is one this device does not sync.
+   */
+  async applyRemoteRename(oldPath, newPath) {
+    var _a, _b;
+    const skipped = (p) => isIgnoredPath(p) || this.isExcludedFn(p);
+    if (!this.renameFileFn || !this.trashFileFn || oldPath === newPath || skipped(oldPath))
+      return false;
+    const file = this.vault.getAbstractFileByPath(oldPath);
+    const trash = isIgnoredPath(newPath);
+    if (!(file instanceof import_obsidian2.TFile) || !trash && this.vault.getAbstractFileByPath(newPath))
+      return false;
+    (_a = this.ignorePathFn) == null ? void 0 : _a.call(this, oldPath);
+    (_b = this.ignorePathFn) == null ? void 0 : _b.call(this, newPath);
+    try {
+      if (trash) {
+        await this.trashFileFn(file);
+        this.fileIds.delete(oldPath);
+        this.clearSyncState(oldPath);
+        return true;
+      }
+      for (const folder of this.getParentFolders(newPath)) {
+        if (!this.vault.getAbstractFileByPath(folder)) {
+          await this.vault.createFolder(folder);
+        }
+      }
+      await this.renameFileFn(file, newPath);
+      await this.handleFileRename(oldPath, newPath);
+      return true;
+    } catch (error) {
+      console.warn(`[FileSyncService] Could not rename ${oldPath} to ${newPath}:`, error);
+      return false;
+    } finally {
+      const unignore = this.unignorePathFn;
+      if (unignore) {
+        setTimeout(() => {
+          unignore(oldPath);
+          unignore(newPath);
+        }, 500);
+      }
+    }
+  }
+  /**
+   * Apply renames found in a server listing (a known file_id at a new path), then learn the ids of
+   * the files that exist here. Run before comparing local and remote paths.
+   */
+  async applyRemoteRenames(remoteFiles) {
+    let renamed = 0;
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      const pathById = new Map(Array.from(this.fileIds, ([path, id]) => [id, path]));
+      for (const remote of remoteFiles) {
+        const oldPath = remote.file_id ? pathById.get(remote.file_id) : void 0;
+        if (oldPath && await this.applyRemoteRename(oldPath, remote.path)) {
+          this.setFileId(remote.path, remote.file_id);
+          renamed++;
+          progressed = true;
+        }
+      }
+    }
+    for (const remote of remoteFiles) {
+      if (this.vault.getAbstractFileByPath(remote.path) instanceof import_obsidian2.TFile) {
+        this.setFileId(remote.path, remote.file_id);
+      }
+    }
+    await this.saveSyncState();
+    return renamed;
+  }
   /**
    * Upload file to remote
    * @param file - File to upload
@@ -6032,6 +6221,9 @@ var FileSyncService = class {
   async uploadFile(file, forceCreate = false, skipSaveState = false) {
     if (!this.vaultId) {
       throw new Error("Vault not initialized");
+    }
+    if (isIgnoredPath(file.path)) {
+      return { success: true, path: file.path, operation: "upload", timestamp: Date.now(), skipped: true };
     }
     if (this.isFileReadOnly(file.path)) {
       console.debug(`Skipping upload for read-only file: ${file.path} (cross-tenant vault with read permission)`);
@@ -6104,10 +6296,11 @@ var FileSyncService = class {
       }
       let result;
       if (forceCreate) {
-        await this.apiClient.createFile(this.vaultId, {
+        const created = await this.apiClient.createFile(this.vaultId, {
           path: file.path,
           content
         });
+        this.setFileId(file.path, created == null ? void 0 : created.file_id);
         result = {
           success: true,
           path: file.path,
@@ -6120,6 +6313,7 @@ var FileSyncService = class {
         if (exists) {
           const remoteFile = await this.apiClient.getFileByPath(this.vaultId, file.path);
           await this.apiClient.updateFile(this.vaultId, remoteFile.file_id, { content });
+          this.setFileId(file.path, remoteFile.file_id);
           result = {
             success: true,
             path: file.path,
@@ -6128,10 +6322,11 @@ var FileSyncService = class {
             timestamp: Date.now()
           };
         } else {
-          await this.apiClient.createFile(this.vaultId, {
+          const created = await this.apiClient.createFile(this.vaultId, {
             path: file.path,
             content
           });
+          this.setFileId(file.path, created == null ? void 0 : created.file_id);
           result = {
             success: true,
             path: file.path,
@@ -6236,9 +6431,14 @@ var FileSyncService = class {
     if (!this.vaultId) {
       throw new Error("Vault not initialized");
     }
+    if (isIgnoredPath(filePath) || this.isExcludedFn(filePath)) {
+      this.removePendingDownload(filePath);
+      return { success: true, path: filePath, operation: "download", timestamp: Date.now(), skipped: true };
+    }
     try {
       this.updateSyncStatus(filePath, "syncing");
       const remoteFile = await this.apiClient.getFileByPath(this.vaultId, filePath);
+      this.setFileId(filePath, remoteFile.file_id);
       const localFile = this.vault.getAbstractFileByPath(filePath);
       if (localFile && !(localFile instanceof import_obsidian2.TFile)) {
         console.debug(`[downloadFile] ${filePath} exists locally as a folder; treating server entry as a folder marker (no-op).`);
@@ -6449,6 +6649,9 @@ var FileSyncService = class {
   async deleteFile(filePath) {
     if (!this.vaultId) {
       throw new Error("Vault not initialized");
+    }
+    if (isIgnoredPath(filePath)) {
+      return { success: true, path: filePath, operation: "delete", timestamp: Date.now(), skipped: true };
     }
     try {
       const remoteFile = await this.apiClient.getFileByPath(this.vaultId, filePath);
@@ -6715,6 +6918,11 @@ var FileSyncService = class {
     if (status) {
       this.syncStatus.set(newPath, status);
     }
+    const fileId = this.fileIds.get(oldPath);
+    this.fileIds.delete(oldPath);
+    this.setFileId(newPath, fileId);
+    this.locallyDeletedFiles.delete(newPath);
+    this.pendingDownloads.delete(oldPath);
     this.fileHashes.delete(oldPath);
     this.lastSyncTimestamps.delete(oldPath);
     this.syncStatus.delete(oldPath);
@@ -6756,6 +6964,11 @@ var FileSyncService = class {
         this.lastSyncTimestamps.delete(path);
         this.syncStatus.delete(path);
         pruned++;
+      }
+    }
+    for (const path of this.fileIds.keys()) {
+      if (!existingPaths.has(path)) {
+        this.fileIds.delete(path);
       }
     }
     for (const path of this.lastSyncTimestamps.keys()) {
@@ -6943,6 +7156,7 @@ var SyncService = class {
       storage
     );
     this.conflictService = conflictService || null;
+    this.fileSync.setExcludedFn((path) => this.selectiveSyncService.isExcluded(path));
     this.fileSync.setIgnorePathCallbacks(
       (path) => this.fileWatcher.ignorePath(path),
       (path) => this.fileWatcher.unignorePath(path)
@@ -7208,8 +7422,9 @@ var SyncService = class {
       console.debug("[VaultSync] Starting smart sync for vault:", this.vaultId);
       this.eventBus.emit(EVENTS.SYNC_STARTED);
       console.debug("[VaultSync] Fetching files from vault:", this.vaultId);
-      const remoteFiles = await this.apiClient.listFiles(this.vaultId);
+      const remoteFiles = (await this.apiClient.listFiles(this.vaultId)).filter((f) => !this.selectiveSyncService.isExcluded(f.path));
       console.debug(`[VaultSync] Retrieved ${remoteFiles.length} files from vault ${this.vaultId}`);
+      await this.fileSync.applyRemoteRenames(remoteFiles);
       const remoteFileMap = new Map(remoteFiles.map((f) => [f.path, f]));
       const serverDeletedPaths = /* @__PURE__ */ new Set();
       const serverDeletedFolders = [];
@@ -7441,8 +7656,9 @@ var SyncService = class {
       console.debug("[VaultSync] Starting pull all for vault:", this.vaultId);
       this.eventBus.emit(EVENTS.SYNC_STARTED);
       console.debug("[VaultSync] Fetching files from vault:", this.vaultId);
-      const remoteFiles = await this.apiClient.listFiles(this.vaultId);
+      const remoteFiles = (await this.apiClient.listFiles(this.vaultId)).filter((f) => !this.selectiveSyncService.isExcluded(f.path));
       console.debug(`[VaultSync] Retrieved ${remoteFiles.length} files from vault ${this.vaultId}`);
+      await this.fileSync.applyRemoteRenames(remoteFiles);
       const totalFiles = remoteFiles.length;
       for (const remoteFile of remoteFiles) {
         try {
@@ -8091,10 +8307,12 @@ var SyncService = class {
     if (!this.vaultId || !this.lastSyncTimestamp) {
       return;
     }
-    const [changedFiles, deletions] = await Promise.all([
+    const [allChangedFiles, deletions] = await Promise.all([
       this.apiClient.getChangedFiles(this.vaultId, this.lastSyncTimestamp),
       this.apiClient.getDeletedFiles(this.vaultId, this.lastSyncTimestamp).catch(() => [])
     ]);
+    const changedFiles = allChangedFiles.filter((f) => !this.selectiveSyncService.isExcluded(f.path));
+    await this.fileSync.applyRemoteRenames(changedFiles);
     let deletedCount = 0;
     if (deletions.length > 0) {
       const fileDeletions = deletions.filter((d) => !d.is_folder);
@@ -8179,7 +8397,8 @@ var SyncService = class {
     if (!this.vaultId) {
       return;
     }
-    const remoteFiles = await this.apiClient.listFiles(this.vaultId);
+    const remoteFiles = (await this.apiClient.listFiles(this.vaultId)).filter((f) => !this.selectiveSyncService.isExcluded(f.path));
+    await this.fileSync.applyRemoteRenames(remoteFiles);
     const remoteFileMap = new Map(remoteFiles.map((f) => [f.path, f]));
     const localFiles = this.vault.getFiles();
     const syncableLocalFiles = localFiles.filter((f) => this.fileWatcher.shouldSyncFile(f));
@@ -10627,78 +10846,6 @@ var UploadProgressModal = class extends import_obsidian8.Modal {
 var import_obsidian10 = require("obsidian");
 init_types();
 
-// src/utils/helpers.ts
-function getBackoffDelay(attempt, baseDelay = 1e3) {
-  return Math.min(baseDelay * Math.pow(2, attempt), 3e4);
-}
-function formatRelativeTime(date) {
-  const now = /* @__PURE__ */ new Date();
-  const diffMs = now.getTime() - date.getTime();
-  const diffSecs = Math.floor(diffMs / 1e3);
-  const diffMins = Math.floor(diffSecs / 60);
-  const diffHours = Math.floor(diffMins / 60);
-  const diffDays = Math.floor(diffHours / 24);
-  if (diffSecs < 60)
-    return "Just now";
-  if (diffMins < 60)
-    return `${diffMins} minute${diffMins > 1 ? "s" : ""} ago`;
-  if (diffHours < 24)
-    return `${diffHours} hour${diffHours > 1 ? "s" : ""} ago`;
-  if (diffDays < 7)
-    return `${diffDays} day${diffDays > 1 ? "s" : ""} ago`;
-  return date.toLocaleDateString();
-}
-function parseErrorMessage(error) {
-  if (typeof error === "string")
-    return error;
-  if (error instanceof Error)
-    return error.message;
-  if (error && typeof error === "object" && "message" in error) {
-    const msg = error.message;
-    if (typeof msg === "string")
-      return msg;
-  }
-  if (error && typeof error === "object" && "error" in error) {
-    const nestedError = error.error;
-    if (nestedError && typeof nestedError === "object" && "message" in nestedError) {
-      const msg = nestedError.message;
-      if (typeof msg === "string")
-        return msg;
-    }
-  }
-  return "An unknown error occurred";
-}
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-function isNonRetryableClientError(error) {
-  const message = error instanceof Error ? error.message : String(error);
-  const httpStatusMatch = message.match(/HTTP\s+(\d{3})/);
-  if (httpStatusMatch) {
-    const status = parseInt(httpStatusMatch[1], 10);
-    return status >= 400 && status < 500 && status !== 429;
-  }
-  return false;
-}
-async function retryWithBackoff(fn, maxAttempts = 3, baseDelay = 1e3) {
-  let lastError;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    try {
-      return await fn();
-    } catch (error) {
-      lastError = error;
-      if (isNonRetryableClientError(error)) {
-        throw error;
-      }
-      if (attempt < maxAttempts - 1) {
-        const delay = getBackoffDelay(attempt, baseDelay);
-        await sleep(delay);
-      }
-    }
-  }
-  throw lastError;
-}
-
 // src/ui/ConflictResolutionModal.ts
 var import_obsidian9 = require("obsidian");
 init_types();
@@ -11817,7 +11964,7 @@ var APIClient = class _APIClient {
     const response = await this.requestWithRetry(
       API_ENDPOINTS.FILES(vaultId)
     );
-    return response.files.map((f) => ({
+    return response.files.filter((f) => !isIgnoredPath(f.path)).map((f) => ({
       file_id: f.file_id,
       vault_id: f.vault_id,
       path: f.path,
@@ -11836,7 +11983,7 @@ var APIClient = class _APIClient {
     const response = await this.requestWithRetry(
       `${API_ENDPOINTS.FILES(vaultId)}/changes?since=${encodeURIComponent(sinceISO)}`
     );
-    return response.files.map((f) => ({
+    return response.files.filter((f) => !isIgnoredPath(f.path)).map((f) => ({
       file_id: f.file_id,
       vault_id: f.vault_id,
       path: f.path,
@@ -11855,7 +12002,7 @@ var APIClient = class _APIClient {
       const response = await this.requestWithRetry(
         API_ENDPOINTS.FILE_DELETIONS(vaultId, since.toISOString())
       );
-      return response.deletions || [];
+      return (response.deletions || []).filter((d) => !isIgnoredPath(d.file_path));
     } catch (error) {
       logger.warn("Failed to fetch server deletions (server may not support this yet)", error);
       return [];
@@ -11885,7 +12032,12 @@ var APIClient = class _APIClient {
           body: JSON.stringify({ inventory })
         }
       );
-      return response.data;
+      const delta = response.data;
+      return delta && {
+        ...delta,
+        out_of_date: delta.out_of_date.filter((e) => !isIgnoredPath(e.path)),
+        unknown_to_server: delta.unknown_to_server.filter((p) => !isIgnoredPath(p))
+      };
     } catch (error) {
       logger.warn("reconcileDeviceInventory failed (server may be older)", error);
       return null;
@@ -15367,6 +15519,10 @@ var VaultSyncPlugin = class extends import_obsidian22.Plugin {
       // Share instance so hash maps stay consistent
     );
     this.syncService.setDeviceId(this.settings.deviceId);
+    this.fileSyncService.setRenameFileFn(
+      (file, newPath) => this.app.vault.rename(file, newPath),
+      (file) => this.app.fileManager.trashFile(file)
+    );
     this.initialSyncService = new InitialSyncService(
       this.app,
       this.apiClient,
@@ -16036,6 +16192,9 @@ ${data.error}`, 1e4);
     }
     try {
       const { file_path, operation, device_id, old_path } = data;
+      if (isIgnoredPath(file_path) && (!old_path || isIgnoredPath(old_path))) {
+        return;
+      }
       if (device_id === this.settings.deviceId) {
         logger.debug(`[VaultConnect] Skipping sync event from own device: ${file_path}`);
         return;
@@ -16060,19 +16219,12 @@ ${data.error}`, 1e4);
         return;
       }
       if (operation === "rename" && old_path) {
-        const oldFile = this.app.vault.getAbstractFileByPath(old_path);
-        if (oldFile instanceof import_obsidian22.TFile) {
-          logger.debug(`[VaultConnect] Renaming file: ${old_path} -> ${file_path}`);
-          await this.app.vault.rename(oldFile, file_path);
-          this.batchNotification("rename", `${old_path} \u2192 ${file_path}`);
-          if (this.fileSyncService) {
-            await this.fileSyncService.handleFileRename(old_path, file_path);
-          }
-        } else {
-          logger.debug(`[VaultConnect] Old file not found, treating rename as create: ${file_path}`);
-          if (this.fileSyncService) {
+        if (this.fileSyncService) {
+          if (await this.fileSyncService.applyRemoteRename(old_path, file_path)) {
+            this.batchNotification("rename", `${old_path} \u2192 ${file_path}`);
+          } else if (!this.app.vault.getAbstractFileByPath(file_path)) {
             const result = await this.fileSyncService.downloadFile(file_path);
-            if (result.success) {
+            if (result.success && !result.skipped) {
               this.batchNotification("create", file_path);
             }
           }
@@ -16131,6 +16283,8 @@ ${data.error}`, 1e4);
   }
   handleConflict(data) {
     const { file_path } = data;
+    if (isIgnoredPath(file_path))
+      return;
     new import_obsidian22.Notice(`Conflict detected in ${file_path}. Please resolve manually.`, 1e4);
   }
   /**

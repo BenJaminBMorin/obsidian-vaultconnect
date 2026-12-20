@@ -182,7 +182,10 @@ export class FileWatcherService {
    */
   handleRename(file: TAbstractFile, oldPath: string): void {
     if (!this.isWatching) return;
-    
+
+    // Our own move to follow a rename made on the server.
+    if (this.isPathIgnored(oldPath) && this.isPathIgnored(file.path)) return;
+
     if (file instanceof TFile && this.shouldSyncFile(file)) {
       this.debounceFileChange(file, 'rename', oldPath);
     }

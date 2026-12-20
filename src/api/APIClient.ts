@@ -2,7 +2,7 @@ import { Platform, requestUrl, RequestUrlParam } from 'obsidian';
 import { AuthService } from '../services/AuthService';
 import { VaultInfo, FileInfo, FileContent, ConflictInfo, ConflictType } from '../types';
 import { API_ENDPOINTS } from '../utils/constants';
-import { retryWithBackoff, parseErrorMessage } from '../utils/helpers';
+import { retryWithBackoff, parseErrorMessage, isIgnoredPath } from '../utils/helpers';
 import { logger } from '../utils/logger';
 
 export interface APIResponse<T> {
@@ -402,7 +402,7 @@ export class APIClient {
       API_ENDPOINTS.FILES(vaultId)
     );
 
-    return response.files.map(f => ({
+    return response.files.filter(f => !isIgnoredPath(f.path)).map(f => ({
       file_id: f.file_id,
       vault_id: f.vault_id,
       path: f.path,
@@ -423,7 +423,7 @@ export class APIClient {
       `${API_ENDPOINTS.FILES(vaultId)}/changes?since=${encodeURIComponent(sinceISO)}`
     );
 
-    return response.files.map(f => ({
+    return response.files.filter(f => !isIgnoredPath(f.path)).map(f => ({
       file_id: f.file_id,
       vault_id: f.vault_id,
       path: f.path,
@@ -446,7 +446,7 @@ export class APIClient {
       }>(
         API_ENDPOINTS.FILE_DELETIONS(vaultId, since.toISOString())
       );
-      return response.deletions || [];
+      return (response.deletions || []).filter(d => !isIgnoredPath(d.file_path));
     } catch (error) {
       // If endpoint doesn't exist (old server), return empty — graceful degradation
       logger.warn('Failed to fetch server deletions (server may not support this yet)', error);
@@ -492,7 +492,12 @@ export class APIClient {
           body: JSON.stringify({ inventory }),
         }
       );
-      return response.data;
+      const delta = response.data;
+      return delta && {
+        ...delta,
+        out_of_date: delta.out_of_date.filter(e => !isIgnoredPath(e.path)),
+        unknown_to_server: delta.unknown_to_server.filter(p => !isIgnoredPath(p)),
+      };
     } catch (error) {
       // 404 (older server without device-inventory routes) → null, plugin
       // continues without delta-driven self-heal. Other errors also return

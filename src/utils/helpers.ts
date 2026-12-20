@@ -224,3 +224,18 @@ export function isOnline(): boolean {
 export function generateId(): string {
   return `${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
 }
+
+/**
+ * Dot-folders at the vault root belong to other tools (`.ans/`, `.git/`, `.trash/`) or to Obsidian
+ * itself. Obsidian does not index them, so the plugin cannot tell what is in them locally and must
+ * never download, upload, delete or rename anything inside. Matching ignores case, as Apple file
+ * systems do.
+ */
+const IGNORED_ROOT_ENTRIES = ['.ans', '.trash', '.obsidian'];
+
+export function isIgnoredPath(path: string): boolean {
+  const [first, ...rest] = path.replace(/^\/+/, '').split('/');
+  if (!first.startsWith('.')) return false;
+  // A lone name such as `.gitignore` is a file, not a folder.
+  return rest.length > 0 || IGNORED_ROOT_ENTRIES.includes(first.toLowerCase());
+}

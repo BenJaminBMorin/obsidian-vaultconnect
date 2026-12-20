@@ -156,6 +156,8 @@ export class SyncService {
 
     this.conflictService = conflictService || null;
 
+    this.fileSync.setExcludedFn((path: string) => this.selectiveSyncService.isExcluded(path));
+
     // Wire up ignore path callbacks so downloads don't trigger re-upload sync loops
     this.fileSync.setIgnorePathCallbacks(
       (path: string) => this.fileWatcher.ignorePath(path),
@@ -505,8 +507,11 @@ export class SyncService {
 
       // Get all remote files
       console.debug('[VaultSync] Fetching files from vault:', this.vaultId);
-      const remoteFiles = await this.apiClient.listFiles(this.vaultId);
+      const remoteFiles = (await this.apiClient.listFiles(this.vaultId))
+        .filter(f => !this.selectiveSyncService.isExcluded(f.path));
       console.debug(`[VaultSync] Retrieved ${remoteFiles.length} files from vault ${this.vaultId}`);
+      // Before comparing paths, or a renamed file looks like one deleted and one new.
+      await this.fileSync.applyRemoteRenames(remoteFiles);
       const remoteFileMap = new Map(remoteFiles.map(f => [f.path, f]));
 
       // Fetch server-side deletions to prevent re-uploading deleted files.
@@ -820,8 +825,11 @@ export class SyncService {
 
       // Get all remote files
       console.debug('[VaultSync] Fetching files from vault:', this.vaultId);
-      const remoteFiles = await this.apiClient.listFiles(this.vaultId);
+      const remoteFiles = (await this.apiClient.listFiles(this.vaultId))
+        .filter(f => !this.selectiveSyncService.isExcluded(f.path));
       console.debug(`[VaultSync] Retrieved ${remoteFiles.length} files from vault ${this.vaultId}`);
+      // Before comparing paths, or a renamed file looks like one deleted and one new.
+      await this.fileSync.applyRemoteRenames(remoteFiles);
       const totalFiles = remoteFiles.length;
 
       for (const remoteFile of remoteFiles) {
@@ -1611,10 +1619,13 @@ export class SyncService {
     }
 
     // Fetch changed files AND deletions in parallel for efficiency
-    const [changedFiles, deletions] = await Promise.all([
+    const [allChangedFiles, deletions] = await Promise.all([
       this.apiClient.getChangedFiles(this.vaultId, this.lastSyncTimestamp),
       this.apiClient.getDeletedFiles(this.vaultId, this.lastSyncTimestamp).catch((): Array<{ file_path: string; deleted_at: string; deleted_by: string; is_folder?: boolean }> => [])
     ]);
+
+    const changedFiles = allChangedFiles.filter(f => !this.selectiveSyncService.isExcluded(f.path));
+    await this.fileSync.applyRemoteRenames(changedFiles);
 
     // Process server-side deletions immediately
     let deletedCount = 0;
@@ -1729,7 +1740,9 @@ export class SyncService {
     }
 
     // Get remote file list (all files)
-    const remoteFiles = await this.apiClient.listFiles(this.vaultId);
+    const remoteFiles = (await this.apiClient.listFiles(this.vaultId))
+      .filter(f => !this.selectiveSyncService.isExcluded(f.path));
+    await this.fileSync.applyRemoteRenames(remoteFiles);
     const remoteFileMap = new Map(remoteFiles.map(f => [f.path, f]));
 
     // Get local files (including binary — getMarkdownFiles() only returns .md)
