@@ -169,21 +169,33 @@ export interface E2EGrantResponse {
 }
 
 // Default request timeout in milliseconds (30 seconds)
-/** A server path this device may act on: safe to use inside the vault, and not another app's folder. */
-function isUsablePath(path: string): boolean {
-  if (!isSafeServerPath(path)) {
-    logger.warn('Ignoring unsafe path from server', path);
-    return false;
-  }
-  return !isIgnoredPath(path);
-}
-
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
 
 /**
  * API Client for VaultSync REST API
  */
 export class APIClient {
+  /** Paths the server sent that were refused as unsafe, kept so the user can be told. */
+  private rejectedPaths?: Set<string>;
+
+  /** A server path this device may act on: safe to use inside the vault, and not another app's folder. */
+  private isUsablePath(path: string): boolean {
+    if (!isSafeServerPath(path)) {
+      this.rejectedPaths = this.rejectedPaths ?? new Set();
+      if (!this.rejectedPaths.has(path)) {
+        this.rejectedPaths.add(path);
+        logger.warn(`Skipping a file the server lists under an unsafe path: ${JSON.stringify(path)}`);
+      }
+      return false;
+    }
+    return !isIgnoredPath(path);
+  }
+
+  /** Every unsafe path the server has sent since the plugin loaded. Those files are not synced. */
+  getRejectedPaths(): string[] {
+    return [...(this.rejectedPaths ?? [])];
+  }
+
   private authService: AuthService;
   private baseURL: string;
   private requestTimeoutMs: number;
@@ -294,9 +306,9 @@ export class APIClient {
 
     if (response.status >= 400) {
       const errorData = response.json || {};
-      throw new Error(
-        errorData.error?.message ||
-        `HTTP ${response.status}`
+      throw Object.assign(
+        new Error(errorData.error?.message || `HTTP ${response.status}`),
+        { status: response.status }
       );
     }
 
@@ -411,7 +423,7 @@ export class APIClient {
       API_ENDPOINTS.FILES(vaultId)
     );
 
-    return response.files.filter(f => isUsablePath(f.path)).map(f => ({
+    return response.files.filter(f => this.isUsablePath(f.path)).map(f => ({
       file_id: f.file_id,
       vault_id: f.vault_id,
       path: f.path,
@@ -432,7 +444,7 @@ export class APIClient {
       `${API_ENDPOINTS.FILES(vaultId)}/changes?since=${encodeURIComponent(sinceISO)}`
     );
 
-    return response.files.filter(f => isUsablePath(f.path)).map(f => ({
+    return response.files.filter(f => this.isUsablePath(f.path)).map(f => ({
       file_id: f.file_id,
       vault_id: f.vault_id,
       path: f.path,
@@ -457,9 +469,13 @@ export class APIClient {
       );
       return (response.deletions || []).filter(d => !isIgnoredPath(d.file_path));
     } catch (error) {
-      // If endpoint doesn't exist (old server), return empty — graceful degradation
-      logger.warn('Failed to fetch server deletions (server may not support this yet)', error);
-      return [];
+      // An old server has no such endpoint: it records no deletions, so there are none to apply.
+      if ((error as { status?: number })?.status === 404) {
+        logger.warn('Server has no deletions endpoint (older server)', error);
+        return [];
+      }
+      // Anything else means the deletions are unknown, which callers must not read as "none".
+      throw error;
     }
   }
 
@@ -504,7 +520,7 @@ export class APIClient {
       const delta = response.data;
       return delta && {
         ...delta,
-        out_of_date: delta.out_of_date.filter(e => isUsablePath(e.path)),
+        out_of_date: delta.out_of_date.filter(e => this.isUsablePath(e.path)),
         unknown_to_server: delta.unknown_to_server.filter(p => !isIgnoredPath(p)),
       };
     } catch (error) {

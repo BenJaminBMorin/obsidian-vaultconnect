@@ -1,6 +1,6 @@
 import { Notice, TFile } from 'obsidian';
 import { FileSyncService } from '../FileSyncService';
-import { SyncService, SyncMode, MAX_AUTOMATIC_REMOTE_DELETES } from '../SyncService';
+import { SyncService, SyncMode, MAX_AUTOMATIC_REMOTE_DELETES, LIVE_DELETE_WINDOW_MS } from '../SyncService';
 
 jest.mock('obsidian', () => ({ ...jest.requireActual('../../__mocks__/obsidian'), Notice: jest.fn() }));
 
@@ -26,9 +26,15 @@ function setup(localPaths: string[], options: { excluded?: string[]; changed?: s
   const storage = { get: jest.fn(async () => null), set: jest.fn(async () => undefined) };
   const eventBus = { emit: jest.fn(), on: jest.fn(() => () => undefined) };
   let deletions: Deletion[] = [];
+  let deletionsError: Error | null = null;
+  let rejected: string[] = [];
   const listed = (paths: string[] = []) => paths.map(path => ({ path, hash: 'h' }));
   const api = {
-    getDeletedFiles: jest.fn(async () => deletions.map(d => ({ deleted_at: DELETED_AT, deleted_by: 'u', ...d }))),
+    getDeletedFiles: jest.fn(async () => {
+      if (deletionsError) throw deletionsError;
+      return deletions.map(d => ({ deleted_at: DELETED_AT, deleted_by: 'u', ...d }));
+    }),
+    getRejectedPaths: jest.fn(() => rejected),
     getChangedFiles: jest.fn(async () => listed(options.changed)),
     listFiles: jest.fn(async () => listed(options.remote)),
     reconcileDeviceInventory: jest.fn(async () => null),
@@ -54,6 +60,12 @@ function setup(localPaths: string[], options: { excluded?: string[]; changed?: s
   return {
     service, files, trash, upload, vault, storage, fileSync,
     setDeletions: (next: Deletion[]) => { deletions = next; },
+    failDeletions: (error: Error | null) => { deletionsError = error; },
+    setRejected: (next: string[]) => { rejected = next; },
+    fileEvent: (path: string, action = 'modify') =>
+      internals.handleFileChange({ file: files.get(path), path, action }) as Promise<void>,
+    enqueue: jest.spyOn(internals.syncQueue, 'enqueue').mockResolvedValue(undefined),
+    live: (path: string, at?: string) => service.applyLiveRemoteDelete(path, at),
     left: () => [...files.keys()].sort(),
     incremental: () => internals.performIncrementalCheck() as Promise<void>,
     periodic: () => internals.performSyncCheck() as Promise<void>,
@@ -258,5 +270,218 @@ describe('stale local copies found outside a sync', () => {
     expect(result.filesDeleted).toBe(1);
     expect(t.trash).toHaveBeenCalledTimes(1);
     expect(t.vault.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe('pushing everything', () => {
+  it('applies the same rules to stale copies', async () => {
+    const t = setup(['private/a.md', 'private-notes/x.md', 'edited.md', 'gone/a.md'], { excluded: ['private'] });
+    t.files.get('edited.md')!.stat.mtime = AFTER;
+    t.setDeletions([
+      { file_path: 'private', is_folder: true },
+      { file_path: 'edited.md' },
+      { file_path: 'gone/', is_folder: true },
+      { file_path: '', is_folder: true },
+    ]);
+    warn();
+
+    await t.service.pushAll();
+
+    expect(t.left()).toEqual(['edited.md', 'private-notes/x.md', 'private/a.md']);
+    expect(t.upload.mock.calls.map(c => c[0].path).sort()).toEqual(['edited.md', 'private-notes/x.md']);
+  });
+
+  it('neither removes nor pushes a batch above the limit', async () => {
+    const t = setup([...many(MAX_AUTOMATIC_REMOTE_DELETES + 1), 'new.md']);
+    t.setDeletions([{ file_path: 'bulk', is_folder: true }]);
+    warn();
+
+    await t.service.pushAll();
+
+    expect(t.trash).not.toHaveBeenCalled();
+    expect(t.upload.mock.calls.map(c => c[0].path)).toEqual(['new.md']);
+    expect(Notice).toHaveBeenCalledTimes(1);
+  });
+
+  it('pushes nothing when the deletions cannot be fetched', async () => {
+    const t = setup(['a.md']);
+    t.failDeletions(new Error('HTTP 503'));
+    warn();
+
+    const result = await t.service.pushAll();
+
+    expect(result.success).toBe(false);
+    expect(t.upload).not.toHaveBeenCalled();
+    expect(t.trash).not.toHaveBeenCalled();
+  });
+});
+
+describe('a local file event', () => {
+  it('trashes a stale copy instead of uploading it', async () => {
+    const t = setup(['a.md', 'private-notes/x.md']);
+    t.setDeletions([{ file_path: 'a.md' }, { file_path: 'private', is_folder: true }]);
+
+    await t.fileEvent('a.md');
+    await t.fileEvent('private-notes/x.md');
+
+    expect(t.left()).toEqual(['private-notes/x.md']);
+    expect(t.vault.delete).not.toHaveBeenCalled();
+    expect(t.enqueue.mock.calls.map(c => c[0])).toEqual(['private-notes/x.md']);
+  });
+
+  it('uploads a file edited after the deletion', async () => {
+    const t = setup(['a.md']);
+    t.files.get('a.md')!.stat.mtime = AFTER;
+    t.setDeletions([{ file_path: 'a.md' }]);
+
+    await t.fileEvent('a.md');
+
+    expect(t.trash).not.toHaveBeenCalled();
+    expect(t.enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('neither removes nor uploads a file that belongs to a held batch', async () => {
+    const t = setup(many(MAX_AUTOMATIC_REMOTE_DELETES + 1));
+    t.setDeletions([{ file_path: 'bulk', is_folder: true }]);
+    warn();
+
+    await t.fileEvent('bulk/0.md', 'create');
+    await t.fileEvent('bulk/1.md', 'create');
+
+    expect(t.trash).not.toHaveBeenCalled();
+    expect(t.enqueue).not.toHaveBeenCalled();
+    expect(Notice).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a live delete event', () => {
+  it('trashes the file, and reports a file that is not there', async () => {
+    const t = setup(['a.md']);
+
+    expect(await t.live('a.md')).toBe('trashed');
+    expect(await t.live('a.md')).toBe('absent');
+    expect(t.vault.delete).not.toHaveBeenCalled();
+  });
+
+  it('keeps excluded files, dot-folders and unsafe paths', async () => {
+    const t = setup(['private/a.md', '.ans/ink/a.bin'], { excluded: ['private'] });
+    warn();
+
+    expect(await t.live('private/a.md')).toBe('kept');
+    expect(await t.live('.ans/ink/a.bin')).toBe('kept');
+    expect(await t.live('../a.md')).toBe('absent');
+    expect(t.trash).not.toHaveBeenCalled();
+  });
+
+  it('keeps a file modified after the event time, or while it is being edited', async () => {
+    const t = setup(['edited.md', 'old.md', 'typing.md']);
+    t.files.get('edited.md')!.stat.mtime = AFTER;
+    jest.spyOn((t.service as any).fileWatcher, 'hasPendingChange').mockImplementation(p => p === 'typing.md');
+
+    expect(await t.live('edited.md', DELETED_AT)).toBe('kept');
+    expect(await t.live('edited.md', 'not a date')).toBe('kept');
+    expect(await t.live('typing.md', DELETED_AT)).toBe('kept');
+    expect(await t.live('old.md', DELETED_AT)).toBe('trashed');
+  });
+
+  it('stops after the limit within the window, then leaves the rest to a smart sync the user starts', async () => {
+    const paths = many(MAX_AUTOMATIC_REMOTE_DELETES + 5);
+    const t = setup(paths);
+    warn();
+
+    const outcomes = [];
+    for (const path of paths) outcomes.push(await t.live(path, DELETED_AT));
+
+    expect(outcomes.filter(o => o === 'trashed')).toHaveLength(MAX_AUTOMATIC_REMOTE_DELETES);
+    expect(outcomes.slice(MAX_AUTOMATIC_REMOTE_DELETES)).toEqual(Array(5).fill('held'));
+    expect(Notice).toHaveBeenCalledTimes(1);
+
+    // The sync check sees the five that are left. Five is under the limit, but they stay held.
+    t.setDeletions([{ file_path: 'bulk', is_folder: true }]);
+    await t.periodic();
+    expect(t.left()).toHaveLength(5);
+    expect(t.cursor().getTime()).toBe(BEFORE);
+    expect(Notice).toHaveBeenCalledTimes(1);
+
+    await t.service.smartSync({ userStarted: true });
+    expect(t.left()).toEqual([]);
+    expect(t.upload).not.toHaveBeenCalled();
+  });
+
+  it('counts only events inside the window', async () => {
+    const paths = many(MAX_AUTOMATIC_REMOTE_DELETES + 1);
+    const t = setup(paths);
+    const now = jest.spyOn(Date, 'now').mockReturnValue(AFTER);
+
+    for (const path of paths.slice(0, -1)) await t.live(path, DELETED_AT);
+    now.mockReturnValue(AFTER + LIVE_DELETE_WINDOW_MS);
+
+    expect(await t.live(paths[paths.length - 1], DELETED_AT)).toBe('trashed');
+    expect(Notice).not.toHaveBeenCalled();
+  });
+});
+
+describe('when the deletions cannot be fetched', () => {
+  const outage = () => {
+    const t = setup(['only-here.md', 'both.md'], { remote: ['both.md', 'only-there.md'] });
+    t.failDeletions(new Error('HTTP 503'));
+    jest.spyOn(t.fileSync, 'downloadFile').mockImplementation(async (path: string) => (
+      { success: true, path, operation: 'download', timestamp: 0 } as any
+    ));
+    warn();
+    return t;
+  };
+
+  it('a smart sync uploads no file found only on this device, and says so', async () => {
+    const t = outage();
+
+    const result = await t.service.smartSync();
+
+    expect(t.upload).not.toHaveBeenCalled();
+    expect(t.trash).not.toHaveBeenCalled();
+    expect(result.filesDownloaded).toBe(1);
+    expect(result.errors.join()).toContain('1 file(s) found only on this device were not uploaded');
+  });
+
+  it('the last-sync timestamp stays, and moves on once the fetch works again', async () => {
+    const t = outage();
+
+    await t.periodic();
+    expect(t.cursor().getTime()).toBe(BEFORE);
+
+    (t.service as any).incrementalCheckCount = 14; // the next check is a full smart sync
+    await t.periodic();
+    expect(t.cursor().getTime()).toBe(BEFORE);
+    expect(t.upload).not.toHaveBeenCalled();
+
+    t.failDeletions(null);
+    await t.periodic();
+    expect(t.cursor().getTime()).toBeGreaterThan(BEFORE);
+  });
+});
+
+describe('files the server lists under an unsafe path', () => {
+  it('are reported to the user once, and again only when there are new ones', async () => {
+    const t = setup([]);
+    t.setRejected(['a//b.md']);
+    warn();
+
+    await t.service.smartSync();
+    await t.periodic();
+    expect(Notice).toHaveBeenCalledTimes(1);
+    expect((Notice as unknown as jest.Mock).mock.calls[0][0]).toContain('1 file(s)');
+
+    t.setRejected(['a//b.md', '/c.md']);
+    await t.periodic();
+    expect(Notice).toHaveBeenCalledTimes(2);
+  });
+
+  it('raise no notice when there are none', async () => {
+    const t = setup(['a.md'], { remote: ['a.md'] });
+
+    await t.service.smartSync();
+    await t.periodic();
+
+    expect(Notice).not.toHaveBeenCalled();
   });
 });

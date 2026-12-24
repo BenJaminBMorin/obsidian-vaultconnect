@@ -32,6 +32,7 @@ interface SyncEventData {
 	device_id?: string;
 	old_path?: string;
 	hash?: string;
+	timestamp?: string;
 }
 
 interface ConflictEventData {
@@ -1095,10 +1096,11 @@ export default class VaultSyncPlugin extends Plugin {
 
 			// Handle delete operation
 			if (operation === 'delete') {
-				const file = this.app.vault.getAbstractFileByPath(file_path);
-				if (file instanceof TFile) {
-					await this.app.fileManager.trashFile(file);
-
+				// Same rules as deletions found by a sync check: see SyncService.applyLiveRemoteDelete.
+				const outcome = this.syncService
+					? await this.syncService.applyLiveRemoteDelete(file_path, data.timestamp)
+					: 'kept';
+				if (outcome === 'trashed') {
 					// Batch notifications for multiple deletes
 					this.batchNotification('delete', file_path);
 
@@ -1107,7 +1109,7 @@ export default class VaultSyncPlugin extends Plugin {
 						this.fileSyncService.clearSyncState(file_path);
 					}
 				} else {
-					logger.debug(`[VaultConnect] File already deleted locally: ${file_path}`);
+					logger.debug(`[VaultConnect] Remote delete not applied (${outcome}): ${file_path}`);
 				}
 				return;
 			}

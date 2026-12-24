@@ -243,10 +243,15 @@ export function isIgnoredPath(path: string): boolean {
 /**
  * Whether a path sent by the server may be used inside the vault. A path must be relative, use `/`
  * only, and name every segment: no `..` or `.` segment, no backslash, no leading or doubled `/`, no
- * drive prefix. Dots inside a name (`v1..2.md`, `Ideas... later.md`) are fine.
+ * drive prefix, no control character. Dots inside a name (`v1..2.md`, `Ideas... later.md`) are fine.
+ *
+ * This refuses only what the server's own validateFilePath refuses, so a name the server accepts is
+ * never dropped here. That is why `:` inside a name, a trailing dot or space, and `~1` are allowed.
  */
 export function isSafeServerPath(path: unknown): path is string {
   if (typeof path !== 'string' || path === '') return false;
-  if (path.includes('\\') || /^[a-zA-Z]:/.test(path)) return false;
-  return path.split('/').every(segment => segment !== '' && segment !== '.' && segment !== '..');
+  // eslint-disable-next-line no-control-regex
+  if (path.includes('\\') || /^[a-zA-Z]:/.test(path) || /[\u0000-\u001f\u007f]/.test(path)) return false;
+  // Windows drops trailing spaces, so ".. " is a parent folder too.
+  return path.split('/').every(segment => segment !== '' && segment !== '.' && segment.trim() !== '..');
 }

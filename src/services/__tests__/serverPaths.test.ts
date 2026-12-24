@@ -6,10 +6,13 @@ import { isSafeServerPath } from '../../utils/helpers';
 const UNSAFE = [
   '', '/', '.', '..', '../x.md', 'a/../b.md', 'a/..', 'a/./b.md', '/etc/passwd', '/a.md',
   'a//b.md', 'a/', 'a\\b.md', '..\\x.md', 'C:/x.md', 'c:x.md', 'C:',
+  'a/.. /b.md', ' ../x.md', 'a\u0000.md', 'a\nb.md', 'a/\tb.md', 'a\u007f.md',
 ];
 const SAFE = [
   'a.md', 'notes/a.md', 'v1..2.md', 'Ideas... later.md', 'notes/..hidden', 'a../b.md', '..a/b.md',
   '.gitignore', '.ans/ink/a.bin', 'dir.with.dots/file', 'Größe/日本語.md', 'a b/c d.md', 'CC/x.md',
+  // Odd, but the server accepts them, so refusing them here would drop a real file from sync.
+  'Meeting 10:30.md', 'notes/Q: why.md', 'Misc./a.md', 'etc.', 'trailing /a.md', 'draft~1.md', 'PROGRA~1/a.md',
 ];
 
 describe('paths sent by the server', () => {
@@ -32,6 +35,17 @@ describe('paths sent by the server', () => {
     expect(paths(await client.listFiles('v'))).toEqual(['a.md', 'v1..2.md']);
     expect(paths(await client.getChangedFiles('v', new Date()))).toEqual(['a.md', 'v1..2.md']);
     expect(paths((await client.reconcileDeviceInventory('v', 'd', [])).out_of_date)).toEqual(['a.md', 'v1..2.md']);
+    // Each dropped path is kept, once, so the user can be told.
+    expect(client.getRejectedPaths().sort()).toEqual([...UNSAFE].sort());
+  });
+
+  it('none are remembered when every path is fine', async () => {
+    const client = Object.create(APIClient.prototype);
+    client.requestWithRetry = jest.fn().mockResolvedValue({ files: [{ path: 'a.md' }, { path: '.ans/x' }] });
+
+    await client.listFiles('v');
+
+    expect(client.getRejectedPaths()).toEqual([]);
   });
 
   function fileSync(localPaths: string[]) {
