@@ -1,5 +1,5 @@
 import { Plugin, Notice, TFile, TAbstractFile, Menu } from 'obsidian';
-import { isIgnoredPath } from './src/utils/helpers';
+import { isIgnoredPath, isSafeServerPath } from './src/utils/helpers';
 import { io, Socket } from 'socket.io-client';
 import { SyncService, SyncMode } from './src/services/SyncService';
 import { FileSyncService } from './src/services/FileSyncService';
@@ -32,6 +32,7 @@ interface SyncEventData {
 	device_id?: string;
 	old_path?: string;
 	hash?: string;
+	timestamp?: string;
 }
 
 interface ConflictEventData {
@@ -1065,6 +1066,14 @@ export default class VaultSyncPlugin extends Plugin {
 		try {
 			const { file_path, operation, device_id, old_path } = data;
 
+			// Nothing is read, written, moved or removed at a path that could leave the vault.
+			// A rename to such a path still takes the file away from its old, usable path: handled below.
+			const renamedAway = operation === 'rename' && !!old_path && isSafeServerPath(old_path);
+			if ((!isSafeServerPath(file_path) && !renamedAway) || (old_path && !isSafeServerPath(old_path))) {
+				logger.warn(`[VaultConnect] Ignoring remote change with an unsafe path: ${file_path}`);
+				return;
+			}
+
 			// Another app's folder. A rename into or out of it still has one side to apply.
 			if (isIgnoredPath(file_path) && (!old_path || isIgnoredPath(old_path))) {
 				return;
@@ -1089,10 +1098,11 @@ export default class VaultSyncPlugin extends Plugin {
 
 			// Handle delete operation
 			if (operation === 'delete') {
-				const file = this.app.vault.getAbstractFileByPath(file_path);
-				if (file instanceof TFile) {
-					await this.app.fileManager.trashFile(file);
-
+				// Same rules as deletions found by a sync check: see SyncService.applyLiveRemoteDelete.
+				const outcome = this.syncService
+					? await this.syncService.applyLiveRemoteDelete(file_path, data.timestamp)
+					: 'kept';
+				if (outcome === 'trashed') {
 					// Batch notifications for multiple deletes
 					this.batchNotification('delete', file_path);
 
@@ -1101,7 +1111,7 @@ export default class VaultSyncPlugin extends Plugin {
 						this.fileSyncService.clearSyncState(file_path);
 					}
 				} else {
-					logger.debug(`[VaultConnect] File already deleted locally: ${file_path}`);
+					logger.debug(`[VaultConnect] Remote delete not applied (${outcome}): ${file_path}`);
 				}
 				return;
 			}
@@ -1109,7 +1119,8 @@ export default class VaultSyncPlugin extends Plugin {
 			// Handle rename operation
 			if (operation === 'rename' && old_path) {
 				if (this.fileSyncService) {
-					if (await this.fileSyncService.applyRemoteRename(old_path, file_path)) {
+					// A move to a path this device does not use removes the local file, as a delete does.
+					if (await this.fileSyncService.applyRemoteRename(old_path, file_path, data.timestamp)) {
 						this.batchNotification('rename', `${old_path} → ${file_path}`);
 					} else if (!this.app.vault.getAbstractFileByPath(file_path)) {
 						// Nothing to move here, treat as create
@@ -1225,7 +1236,7 @@ export default class VaultSyncPlugin extends Plugin {
 			if (this.settings.notifyOnSync) {
 				new Notice('Starting smart sync...');
 			}
-			const result = await this.syncService.smartSync();
+			const result = await this.syncService.smartSync({ userStarted: true });
 
 			if (this.settings.notifyOnSync) {
 				if (result.success) {
