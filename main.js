@@ -2030,6 +2030,13 @@ function isIgnoredPath(path) {
     return false;
   return rest.length > 0 || IGNORED_ROOT_ENTRIES.includes(first.toLowerCase());
 }
+function isSafeServerPath(path) {
+  if (typeof path !== "string" || path === "")
+    return false;
+  if (path.includes("\\") || /^[a-zA-Z]:/.test(path))
+    return false;
+  return path.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
+}
 
 // node_modules/engine.io-parser/build/esm/commons.js
 var PACKET_TYPES = /* @__PURE__ */ Object.create(null);
@@ -6127,6 +6134,13 @@ var FileSyncService = class {
     this.renameFileFn = renameFile;
     this.trashFileFn = trashFile;
   }
+  /** Remove a local file the recoverable way, following the user's Obsidian setting for deleted files. */
+  async trashFile(file) {
+    if (!this.trashFileFn) {
+      throw new Error("No trash function set; the file was kept");
+    }
+    await this.trashFileFn(file);
+  }
   setFileId(path, fileId) {
     if (!fileId)
       return;
@@ -6149,6 +6163,10 @@ var FileSyncService = class {
   async applyRemoteRename(oldPath, newPath) {
     var _a, _b;
     const skipped = (p) => isIgnoredPath(p) || this.isExcludedFn(p);
+    if (!isSafeServerPath(oldPath) || !isSafeServerPath(newPath)) {
+      console.warn(`[FileSyncService] Ignoring rename with an unsafe path: ${oldPath} -> ${newPath}`);
+      return false;
+    }
     if (!this.renameFileFn || !this.trashFileFn || oldPath === newPath || skipped(oldPath))
       return false;
     const file = this.vault.getAbstractFileByPath(oldPath);
@@ -6431,7 +6449,11 @@ var FileSyncService = class {
     if (!this.vaultId) {
       throw new Error("Vault not initialized");
     }
-    if (isIgnoredPath(filePath) || this.isExcludedFn(filePath)) {
+    const unsafe = !isSafeServerPath(filePath);
+    if (unsafe) {
+      console.warn(`[FileSyncService] Refusing to download to an unsafe path: ${filePath}`);
+    }
+    if (unsafe || isIgnoredPath(filePath) || this.isExcludedFn(filePath)) {
       this.removePendingDownload(filePath);
       return { success: true, path: filePath, operation: "download", timestamp: Date.now(), skipped: true };
     }
@@ -7083,6 +7105,7 @@ var FileSyncService = class {
 
 // src/services/SyncService.ts
 init_SelectiveSyncService();
+var MAX_AUTOMATIC_REMOTE_DELETES = 50;
 var SyncService = class {
   constructor(vault, apiClient, eventBus, storage, config, fileSync, conflictService) {
     this.conflictService = null;
@@ -7101,6 +7124,12 @@ var SyncService = class {
     this.serverFileTombstones = /* @__PURE__ */ new Map();
     this.serverFolderTombstones = [];
     this.tombstonesRefreshedAt = 0;
+    // Server deletions above MAX_AUTOMATIC_REMOTE_DELETES are kept back. While any are, the last-sync
+    // timestamp stays put, so every later check still sees them. The paths the user was told about are
+    // remembered for this session: the notice shows once per batch, and only that batch is applied
+    // when the user then starts a smart sync.
+    this.remoteDeletesHeld = false;
+    this.notifiedBulkDeletes = /* @__PURE__ */ new Set();
     // Visibility/resume handling — mobile Obsidian suspends JS in the background, so
     // setInterval doesn't fire while the app is backgrounded. We listen for
     // visibilitychange and trigger a sync check on resume so the user doesn't have
@@ -7271,7 +7300,7 @@ var SyncService = class {
         if (tombstoneAt !== null && file.stat.mtime <= tombstoneAt) {
           console.debug(`[SyncService] Suppressing upload of stale local copy (tombstone at ${new Date(tombstoneAt).toISOString()}, mtime ${new Date(file.stat.mtime).toISOString()}): ${path}`);
           try {
-            await this.vault.delete(file);
+            await this.fileSync.trashFile(file);
             this.fileSync.addLocallyDeleted(path);
           } catch (deleteErr) {
             console.warn(`[SyncService] Failed to delete stale local copy ${path}:`, deleteErr);
@@ -7390,7 +7419,7 @@ var SyncService = class {
   /**
    * Smart Sync: Bidirectional sync with conflict detection
    */
-  async smartSync() {
+  async smartSync(options = {}) {
     if (this.isSyncing) {
       console.debug("[VaultSync] smartSync already in progress, skipping");
       return {
@@ -7426,20 +7455,12 @@ var SyncService = class {
       console.debug(`[VaultSync] Retrieved ${remoteFiles.length} files from vault ${this.vaultId}`);
       await this.fileSync.applyRemoteRenames(remoteFiles);
       const remoteFileMap = new Map(remoteFiles.map((f) => [f.path, f]));
-      const serverDeletedPaths = /* @__PURE__ */ new Set();
-      const serverDeletedFolders = [];
+      let serverDeletions = [];
       try {
         const since = this.lastSyncTimestamp || new Date(Date.now() - 30 * 24 * 60 * 60 * 1e3);
-        const deletions = await this.apiClient.getDeletedFiles(this.vaultId, since);
-        for (const d of deletions) {
-          if (d.is_folder) {
-            serverDeletedFolders.push(d.file_path);
-          } else {
-            serverDeletedPaths.add(d.file_path);
-          }
-        }
-        if (serverDeletedPaths.size > 0 || serverDeletedFolders.length > 0) {
-          console.debug(`[VaultSync] ${serverDeletedPaths.size} file deletion(s), ${serverDeletedFolders.length} folder deletion(s) since ${since.toISOString()}`);
+        serverDeletions = await this.apiClient.getDeletedFiles(this.vaultId, since);
+        if (serverDeletions.length > 0) {
+          console.debug(`[VaultSync] ${serverDeletions.length} server deletion(s) since ${since.toISOString()}`);
         }
       } catch (e) {
         const errMsg = e instanceof Error ? e.message : String(e);
@@ -7447,6 +7468,12 @@ var SyncService = class {
       }
       const localFiles = this.vault.getFiles();
       const localFileMap = new Map(localFiles.map((f) => [f.path, f]));
+      const deletable = this.planRemoteDeletions(
+        serverDeletions,
+        localFiles.filter((f) => !remoteFileMap.has(f.path))
+      );
+      const serverDeleted = new Set(deletable.map((f) => f.path));
+      const holdDeletes = this.shouldHoldRemoteDeletes(deletable, options.userStarted === true);
       const totalFiles = Math.max(localFiles.length, remoteFiles.length);
       let processed = 0;
       for (const localFile of localFiles) {
@@ -7456,12 +7483,12 @@ var SyncService = class {
         try {
           const remoteFile = remoteFileMap.get(localFile.path);
           if (!remoteFile) {
-            const isFileDeleted = serverDeletedPaths.has(localFile.path);
-            const isFolderDeleted = serverDeletedFolders.some((folder) => localFile.path.startsWith(folder));
-            if (isFileDeleted || isFolderDeleted) {
-              console.debug(`[VaultSync] Deleting local file (server-side ${isFolderDeleted ? "folder" : "file"} deletion): ${localFile.path}`);
+            if (serverDeleted.has(localFile.path) && holdDeletes) {
+              console.debug(`[VaultSync] Server deletion held back, file kept: ${localFile.path}`);
+            } else if (serverDeleted.has(localFile.path)) {
+              console.debug(`[VaultSync] Trashing local file (server-side deletion): ${localFile.path}`);
               try {
-                await this.vault.delete(localFile);
+                await this.fileSync.trashFile(localFile);
                 this.fileSync.addLocallyDeleted(localFile.path);
                 result.filesDeleted++;
               } catch (deleteErr) {
@@ -7746,7 +7773,7 @@ var SyncService = class {
           if (tombstoneAt !== null && localFile.stat.mtime <= tombstoneAt) {
             console.debug(`[VaultSync] Skipping push for stale local copy (server-deleted): ${localFile.path}`);
             try {
-              await this.vault.delete(localFile);
+              await this.fileSync.trashFile(localFile);
               this.fileSync.addLocallyDeleted(localFile.path);
               result.filesDeleted++;
             } catch (deleteErr) {
@@ -7796,7 +7823,7 @@ var SyncService = class {
     this.lastSyncTimestamp = null;
     switch (this.config.mode) {
       case "smart_sync" /* SMART_SYNC */:
-        return await this.smartSync();
+        return await this.smartSync({ userStarted: true });
       case "pull_all" /* PULL_ALL */:
         return await this.pullAll();
       case "push_all" /* PUSH_ALL */:
@@ -8098,6 +8125,83 @@ var SyncService = class {
     return latestFolder;
   }
   /**
+   * Which of the given local files the server's deletions allow this device to remove. A file is
+   * left out, and so kept, when the user excluded it or it is outside what this device syncs, when
+   * the server has it again (`livePaths`), or when it was modified after the deletion: that edit is
+   * newer and the next sync uploads it. A folder deletion covers the folder itself and what is under
+   * it, never a sibling whose name merely starts the same way. A deletion whose path is empty, the
+   * vault root or otherwise unsafe is ignored.
+   */
+  planRemoteDeletions(deletions, candidates, livePaths = /* @__PURE__ */ new Set()) {
+    var _a, _b;
+    const fileDeletions = /* @__PURE__ */ new Map();
+    const folderDeletions = [];
+    for (const deletion of deletions) {
+      const raw = deletion.file_path;
+      const path = deletion.is_folder && typeof raw === "string" ? raw.replace(/\/+$/, "") : raw;
+      if (!isSafeServerPath(path)) {
+        console.warn(`[VaultSync] Ignoring server deletion with an empty, root or unsafe path: ${JSON.stringify(raw)}`);
+        continue;
+      }
+      const deletedAt = new Date(deletion.deleted_at).getTime();
+      if (deletion.is_folder) {
+        folderDeletions.push({ path, deletedAt });
+      } else {
+        fileDeletions.set(path, [...(_a = fileDeletions.get(path)) != null ? _a : [], deletedAt]);
+      }
+    }
+    const deletable = [];
+    for (const file of candidates) {
+      const times = [
+        ...(_b = fileDeletions.get(file.path)) != null ? _b : [],
+        ...folderDeletions.filter((folder) => file.path === folder.path || file.path.startsWith(`${folder.path}/`)).map((folder) => folder.deletedAt)
+      ];
+      if (times.length === 0) {
+        continue;
+      }
+      if (isIgnoredPath(file.path) || !this.selectiveSyncService.shouldSyncPath(file.path)) {
+        console.debug(`[VaultSync] Keeping ${file.path}: deleted on the server, but this device does not sync it`);
+        continue;
+      }
+      if (livePaths.has(file.path)) {
+        console.debug(`[VaultSync] Keeping ${file.path}: the server has it again`);
+        continue;
+      }
+      const deletedAt = Math.max(...times);
+      if (!(file.stat.mtime <= deletedAt)) {
+        console.debug(`[VaultSync] Keeping ${file.path}: modified at ${file.stat.mtime}, after the server deletion at ${deletedAt}`);
+        continue;
+      }
+      deletable.push(file);
+    }
+    return deletable;
+  }
+  /**
+   * Whether to keep back the removal of these files. More than MAX_AUTOMATIC_REMOTE_DELETES is never
+   * applied by a sync the plugin started on its own: the user is told, once per batch, and the batch
+   * is applied when they then start a smart sync themselves.
+   */
+  shouldHoldRemoteDeletes(deletable, userStarted) {
+    if (deletable.length <= MAX_AUTOMATIC_REMOTE_DELETES) {
+      return false;
+    }
+    const alreadyTold = deletable.every((f) => this.notifiedBulkDeletes.has(f.path));
+    if (alreadyTold && userStarted) {
+      this.notifiedBulkDeletes.clear();
+      return false;
+    }
+    this.remoteDeletesHeld = true;
+    console.warn(`[VaultSync] Server reported ${deletable.length} deletions (limit ${MAX_AUTOMATIC_REMOTE_DELETES}) \u2014 not applied automatically.`);
+    if (!alreadyTold) {
+      this.notifiedBulkDeletes = new Set(deletable.map((f) => f.path));
+      new import_obsidian3.Notice(
+        `VaultConnect: the server reported ${deletable.length} deletions for files on this device. They were not applied automatically and nothing was removed. Run "Smart sync" to move those files to the trash.`,
+        0
+      );
+    }
+    return true;
+  }
+  /**
    * Start periodic sync check to ensure we stay in sync
    */
   startPeriodicSyncCheck() {
@@ -8142,6 +8246,7 @@ var SyncService = class {
       return;
     }
     try {
+      this.remoteDeletesHeld = false;
       if (this.lastSyncTimestamp) {
         this.incrementalCheckCount++;
         if (this.incrementalCheckCount >= 15) {
@@ -8161,7 +8266,9 @@ var SyncService = class {
         await this.performFullCheck();
       }
       const drainedClean = await this.drainPendingDownloads();
-      if (drainedClean) {
+      if (this.remoteDeletesHeld) {
+        console.warn("[SyncCheck] Server deletions were held back \u2014 keeping lastSyncTimestamp unchanged.");
+      } else if (drainedClean) {
         this.lastSyncTimestamp = /* @__PURE__ */ new Date();
         await this.storage.set(`lastSyncTimestamp:${this.vaultId}`, this.lastSyncTimestamp.toISOString());
       } else {
@@ -8297,7 +8404,7 @@ var SyncService = class {
     await this.fileSync.clearAllSyncState();
     this.lastSyncTimestamp = null;
     await this.storage.set(`lastSyncTimestamp:${this.vaultId}`, null);
-    return await this.smartSync();
+    return await this.smartSync({ userStarted: true });
   }
   /**
    * Perform incremental check - only checks files changed since last sync
@@ -8315,37 +8422,22 @@ var SyncService = class {
     await this.fileSync.applyRemoteRenames(changedFiles);
     let deletedCount = 0;
     if (deletions.length > 0) {
-      const fileDeletions = deletions.filter((d) => !d.is_folder);
-      const folderDeletions = deletions.filter((d) => d.is_folder);
-      console.debug(`[SyncCheck] \u{1F5D1}\uFE0F ${fileDeletions.length} file + ${folderDeletions.length} folder deletion(s) since last sync`);
-      for (const deletion of fileDeletions) {
-        const localFile = this.vault.getAbstractFileByPath(deletion.file_path);
-        if (localFile instanceof import_obsidian3.TFile) {
+      console.debug(`[SyncCheck] \u{1F5D1}\uFE0F ${deletions.length} server deletion(s) since last sync`);
+      const livePaths = new Set(allChangedFiles.map((f) => f.path));
+      const deletable = this.planRemoteDeletions(deletions, this.vault.getFiles(), livePaths);
+      if (!this.shouldHoldRemoteDeletes(deletable, false)) {
+        for (const localFile of deletable) {
           try {
-            await this.vault.delete(localFile);
-            this.fileSync.addLocallyDeleted(deletion.file_path);
-            deletedCount++;
-          } catch (err) {
-            console.error(`[SyncCheck] Failed to delete local file: ${deletion.file_path}`, err);
-          }
-        }
-      }
-      for (const folderDeletion of folderDeletions) {
-        const folderPath = folderDeletion.file_path;
-        const localFiles = this.vault.getFiles().filter((f) => f.path.startsWith(folderPath));
-        for (const localFile of localFiles) {
-          try {
-            await this.vault.delete(localFile);
+            await this.fileSync.trashFile(localFile);
             this.fileSync.addLocallyDeleted(localFile.path);
             deletedCount++;
           } catch (err) {
-            console.error(`[SyncCheck] Failed to delete local file in folder: ${localFile.path}`, err);
+            console.error(`[SyncCheck] Failed to trash local file: ${localFile.path}`, err);
           }
         }
-        console.debug(`[SyncCheck] Deleted ${localFiles.length} file(s) from folder deletion: ${folderPath}`);
       }
       if (deletedCount > 0) {
-        console.debug(`[SyncCheck] \u{1F5D1}\uFE0F Deleted ${deletedCount} local file(s) from server-side deletions`);
+        console.debug(`[SyncCheck] \u{1F5D1}\uFE0F Trashed ${deletedCount} local file(s) from server-side deletions`);
       }
     }
     if (changedFiles.length === 0 && deletedCount === 0) {
@@ -11771,6 +11863,13 @@ var CopyMoveModal = class extends import_obsidian12.Modal {
 // src/api/APIClient.ts
 var import_obsidian13 = require("obsidian");
 init_constants();
+function isUsablePath(path) {
+  if (!isSafeServerPath(path)) {
+    logger.warn("Ignoring unsafe path from server", path);
+    return false;
+  }
+  return !isIgnoredPath(path);
+}
 var DEFAULT_REQUEST_TIMEOUT_MS = 3e4;
 var APIClient = class _APIClient {
   constructor(authService, baseURL, requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
@@ -11964,7 +12063,7 @@ var APIClient = class _APIClient {
     const response = await this.requestWithRetry(
       API_ENDPOINTS.FILES(vaultId)
     );
-    return response.files.filter((f) => !isIgnoredPath(f.path)).map((f) => ({
+    return response.files.filter((f) => isUsablePath(f.path)).map((f) => ({
       file_id: f.file_id,
       vault_id: f.vault_id,
       path: f.path,
@@ -11983,7 +12082,7 @@ var APIClient = class _APIClient {
     const response = await this.requestWithRetry(
       `${API_ENDPOINTS.FILES(vaultId)}/changes?since=${encodeURIComponent(sinceISO)}`
     );
-    return response.files.filter((f) => !isIgnoredPath(f.path)).map((f) => ({
+    return response.files.filter((f) => isUsablePath(f.path)).map((f) => ({
       file_id: f.file_id,
       vault_id: f.vault_id,
       path: f.path,
@@ -12035,7 +12134,7 @@ var APIClient = class _APIClient {
       const delta = response.data;
       return delta && {
         ...delta,
-        out_of_date: delta.out_of_date.filter((e) => !isIgnoredPath(e.path)),
+        out_of_date: delta.out_of_date.filter((e) => isUsablePath(e.path)),
         unknown_to_server: delta.unknown_to_server.filter((p) => !isIgnoredPath(p))
       };
     } catch (error) {
@@ -16192,6 +16291,10 @@ ${data.error}`, 1e4);
     }
     try {
       const { file_path, operation, device_id, old_path } = data;
+      if (!isSafeServerPath(file_path) || old_path && !isSafeServerPath(old_path)) {
+        logger.warn(`[VaultConnect] Ignoring remote change with an unsafe path: ${file_path}`);
+        return;
+      }
       if (isIgnoredPath(file_path) && (!old_path || isIgnoredPath(old_path))) {
         return;
       }
@@ -16303,7 +16406,7 @@ ${data.error}`, 1e4);
       if (this.settings.notifyOnSync) {
         new import_obsidian22.Notice("Starting smart sync...");
       }
-      const result = await this.syncService.smartSync();
+      const result = await this.syncService.smartSync({ userStarted: true });
       if (this.settings.notifyOnSync) {
         if (result.success) {
           new import_obsidian22.Notice(

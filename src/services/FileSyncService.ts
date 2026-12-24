@@ -4,7 +4,7 @@ import { EventBus } from '../core/EventBus';
 import { StorageManager } from '../core/StorageManager';
 import { QueuedOperation } from './SyncQueueService';
 import { LargeFileService } from './LargeFileService';
-import { isIgnoredPath } from '../utils/helpers';
+import { isIgnoredPath, isSafeServerPath } from '../utils/helpers';
 
 /**
  * File sync status
@@ -302,6 +302,14 @@ export class FileSyncService {
     this.trashFileFn = trashFile;
   }
 
+  /** Remove a local file the recoverable way, following the user's Obsidian setting for deleted files. */
+  async trashFile(file: TFile): Promise<void> {
+    if (!this.trashFileFn) {
+      throw new Error('No trash function set; the file was kept');
+    }
+    await this.trashFileFn(file);
+  }
+
   setFileId(path: string, fileId: string | undefined): void {
     if (!fileId) return;
     // A file has one path: drop any older one.
@@ -324,6 +332,10 @@ export class FileSyncService {
    */
   async applyRemoteRename(oldPath: string, newPath: string): Promise<boolean> {
     const skipped = (p: string) => isIgnoredPath(p) || this.isExcludedFn(p);
+    if (!isSafeServerPath(oldPath) || !isSafeServerPath(newPath)) {
+      console.warn(`[FileSyncService] Ignoring rename with an unsafe path: ${oldPath} -> ${newPath}`);
+      return false;
+    }
     if (!this.renameFileFn || !this.trashFileFn || oldPath === newPath || skipped(oldPath)) return false;
 
     const file = this.vault.getAbstractFileByPath(oldPath);
@@ -631,7 +643,11 @@ export class FileSyncService {
       throw new Error('Vault not initialized');
     }
 
-    if (isIgnoredPath(filePath) || this.isExcludedFn(filePath)) {
+    const unsafe = !isSafeServerPath(filePath);
+    if (unsafe) {
+      console.warn(`[FileSyncService] Refusing to download to an unsafe path: ${filePath}`);
+    }
+    if (unsafe || isIgnoredPath(filePath) || this.isExcludedFn(filePath)) {
       this.removePendingDownload(filePath);
       return { success: true, path: filePath, operation: 'download', timestamp: Date.now(), skipped: true };
     }

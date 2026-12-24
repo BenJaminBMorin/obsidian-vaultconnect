@@ -2,7 +2,7 @@ import { Platform, requestUrl, RequestUrlParam } from 'obsidian';
 import { AuthService } from '../services/AuthService';
 import { VaultInfo, FileInfo, FileContent, ConflictInfo, ConflictType } from '../types';
 import { API_ENDPOINTS } from '../utils/constants';
-import { retryWithBackoff, parseErrorMessage, isIgnoredPath } from '../utils/helpers';
+import { retryWithBackoff, parseErrorMessage, isIgnoredPath, isSafeServerPath } from '../utils/helpers';
 import { logger } from '../utils/logger';
 
 export interface APIResponse<T> {
@@ -169,6 +169,15 @@ export interface E2EGrantResponse {
 }
 
 // Default request timeout in milliseconds (30 seconds)
+/** A server path this device may act on: safe to use inside the vault, and not another app's folder. */
+function isUsablePath(path: string): boolean {
+  if (!isSafeServerPath(path)) {
+    logger.warn('Ignoring unsafe path from server', path);
+    return false;
+  }
+  return !isIgnoredPath(path);
+}
+
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
 
 /**
@@ -402,7 +411,7 @@ export class APIClient {
       API_ENDPOINTS.FILES(vaultId)
     );
 
-    return response.files.filter(f => !isIgnoredPath(f.path)).map(f => ({
+    return response.files.filter(f => isUsablePath(f.path)).map(f => ({
       file_id: f.file_id,
       vault_id: f.vault_id,
       path: f.path,
@@ -423,7 +432,7 @@ export class APIClient {
       `${API_ENDPOINTS.FILES(vaultId)}/changes?since=${encodeURIComponent(sinceISO)}`
     );
 
-    return response.files.filter(f => !isIgnoredPath(f.path)).map(f => ({
+    return response.files.filter(f => isUsablePath(f.path)).map(f => ({
       file_id: f.file_id,
       vault_id: f.vault_id,
       path: f.path,
@@ -495,7 +504,7 @@ export class APIClient {
       const delta = response.data;
       return delta && {
         ...delta,
-        out_of_date: delta.out_of_date.filter(e => !isIgnoredPath(e.path)),
+        out_of_date: delta.out_of_date.filter(e => isUsablePath(e.path)),
         unknown_to_server: delta.unknown_to_server.filter(p => !isIgnoredPath(p)),
       };
     } catch (error) {

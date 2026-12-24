@@ -1,5 +1,5 @@
 import { Plugin, Notice, TFile, TAbstractFile, Menu } from 'obsidian';
-import { isIgnoredPath } from './src/utils/helpers';
+import { isIgnoredPath, isSafeServerPath } from './src/utils/helpers';
 import { io, Socket } from 'socket.io-client';
 import { SyncService, SyncMode } from './src/services/SyncService';
 import { FileSyncService } from './src/services/FileSyncService';
@@ -1065,6 +1065,12 @@ export default class VaultSyncPlugin extends Plugin {
 		try {
 			const { file_path, operation, device_id, old_path } = data;
 
+			// Nothing is read, written, moved or removed at a path that could leave the vault.
+			if (!isSafeServerPath(file_path) || (old_path && !isSafeServerPath(old_path))) {
+				logger.warn(`[VaultConnect] Ignoring remote change with an unsafe path: ${file_path}`);
+				return;
+			}
+
 			// Another app's folder. A rename into or out of it still has one side to apply.
 			if (isIgnoredPath(file_path) && (!old_path || isIgnoredPath(old_path))) {
 				return;
@@ -1225,7 +1231,7 @@ export default class VaultSyncPlugin extends Plugin {
 			if (this.settings.notifyOnSync) {
 				new Notice('Starting smart sync...');
 			}
-			const result = await this.syncService.smartSync();
+			const result = await this.syncService.smartSync({ userStarted: true });
 
 			if (this.settings.notifyOnSync) {
 				if (result.success) {

@@ -239,3 +239,14 @@ export function isIgnoredPath(path: string): boolean {
   // A lone name such as `.gitignore` is a file, not a folder.
   return rest.length > 0 || IGNORED_ROOT_ENTRIES.includes(first.toLowerCase());
 }
+
+/**
+ * Whether a path sent by the server may be used inside the vault. A path must be relative, use `/`
+ * only, and name every segment: no `..` or `.` segment, no backslash, no leading or doubled `/`, no
+ * drive prefix. Dots inside a name (`v1..2.md`, `Ideas... later.md`) are fine.
+ */
+export function isSafeServerPath(path: unknown): path is string {
+  if (typeof path !== 'string' || path === '') return false;
+  if (path.includes('\\') || /^[a-zA-Z]:/.test(path)) return false;
+  return path.split('/').every(segment => segment !== '' && segment !== '.' && segment !== '..');
+}
