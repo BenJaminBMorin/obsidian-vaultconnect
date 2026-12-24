@@ -189,6 +189,7 @@ export class SyncService {
     this.conflictService = conflictService || null;
 
     this.fileSync.setExcludedFn((path: string) => this.selectiveSyncService.isExcluded(path));
+    this.fileSync.setRemoteDeleteFn((path, deletedAt) => this.applyLiveRemoteDelete(path, deletedAt));
 
     // Wire up ignore path callbacks so downloads don't trigger re-upload sync loops
     this.fileSync.setIgnorePathCallbacks(
@@ -351,7 +352,16 @@ export class SyncService {
       // stale (it pre-dates the deletion) and uploading would resurrect a file
       // the user already deleted. Trash the local file instead of queueing.
       if ((action === 'create' || action === 'modify') && file) {
-        await this.refreshTombstones();
+        if (!(await this.refreshTombstones())) {
+          // The server's deletions are unknown. Only a file edited since the last completed sync
+          // check is surely a fresh edit; anything else may be a copy of a file deleted there, so
+          // it waits for a sync that can tell.
+          const lastSync = this.lastSyncTimestamp?.getTime();
+          if (lastSync === undefined || !(file.stat.mtime > lastSync)) {
+            console.warn(`[SyncService] Server deletions unknown — upload deferred to the next sync: ${path}`);
+            return;
+          }
+        }
         if (this.planRemoteDeletions(this.serverDeletions, [file]).length > 0) {
           // Judged with every other stale copy, so a large batch is held whole and not eaten away
           // one file event at a time.
@@ -583,7 +593,8 @@ export class SyncService {
         localFiles.filter(f => !remoteFileMap.has(f.path))
       );
       const serverDeleted = new Set(deletable.map(f => f.path));
-      const holdDeletes = this.shouldHoldRemoteDeletes(deletable, options.userStarted === true);
+      // With the deletions unknown there is nothing to judge: whatever was held stays held.
+      const holdDeletes = deletionsUnknown || this.shouldHoldRemoteDeletes(deletable, options.userStarted === true);
 
       const totalFiles = Math.max(localFiles.length, remoteFiles.length);
       let processed = 0;
@@ -1462,7 +1473,8 @@ export class SyncService {
    */
   private shouldHoldRemoteDeletes(deletable: TFile[], userStarted: boolean): boolean {
     if (deletable.length === 0) {
-      // Nothing is waiting any more, so nothing is held.
+      // Nothing is waiting any more, so nothing is held. Callers come here only with deletions
+      // they fetched: a failed fetch says nothing about what is waiting.
       this.holdAllRemoteDeletes = false;
       return false;
     }
@@ -1821,11 +1833,13 @@ export class SyncService {
     }
 
     // Fetch changed files AND deletions in parallel for efficiency
+    let deletionsKnown = true;
     const [allChangedFiles, deletions] = await Promise.all([
       this.apiClient.getChangedFiles(this.vaultId, this.lastSyncTimestamp),
       this.apiClient.getDeletedFiles(this.vaultId, this.lastSyncTimestamp).catch((e): ServerDeletion[] => {
         console.warn('[SyncCheck] Could not fetch server deletions:', e instanceof Error ? e.message : e);
         this.cursorPinned = true;
+        deletionsKnown = false;
         return [];
       })
     ]);
@@ -1835,8 +1849,10 @@ export class SyncService {
 
     // Process server-side deletions immediately
     let deletedCount = 0;
-    if (deletions.length > 0) {
-      console.debug(`[SyncCheck] 🗑️ ${deletions.length} server deletion(s) since last sync`);
+    if (deletionsKnown) {
+      if (deletions.length > 0) {
+        console.debug(`[SyncCheck] 🗑️ ${deletions.length} server deletion(s) since last sync`);
+      }
 
       // A path in the change list exists on the server now: it was created again after the deletion.
       const livePaths = new Set(allChangedFiles.map(f => f.path));

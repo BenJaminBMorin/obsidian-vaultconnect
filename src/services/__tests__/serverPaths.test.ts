@@ -87,13 +87,16 @@ describe('paths sent by the server', () => {
     jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     for (const path of UNSAFE) {
-      expect(await service.applyRemoteRename('a.md', path)).toBe(false);
       expect(await service.applyRemoteRename(path, 'b.md')).toBe(false);
     }
-    expect(await service.applyRemoteRenames([{ path: '../../outside.md', file_id: '1' }])).toBe(0);
-
-    expect(rename).not.toHaveBeenCalled();
     expect(trash).not.toHaveBeenCalled();
+
+    // A file moved to such a path is gone from where this device had it: trashed, never moved.
+    for (const path of UNSAFE) {
+      expect(await service.applyRemoteRename('a.md', path)).toBe(true);
+    }
+    expect(trash).toHaveBeenCalledTimes(UNSAFE.length);
+    expect(rename).not.toHaveBeenCalled();
     expect(vault.createFolder).not.toHaveBeenCalled();
   });
 });

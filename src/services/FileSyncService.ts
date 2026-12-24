@@ -288,6 +288,15 @@ export class FileSyncService {
   private isExcludedFn: (path: string) => boolean = () => false;
   private renameFileFn: ((file: TFile, newPath: string) => Promise<void>) | null = null;
   private trashFileFn?: (file: TFile) => Promise<void>;
+  private remoteDeleteFn?: (path: string, deletedAt?: string) => Promise<string>;
+
+  /**
+   * How to remove a local file because of something the server reported, under the rules and the
+   * limit that apply to every such removal. Resolves to 'trashed' when the file was removed.
+   */
+  setRemoteDeleteFn(remoteDelete: (path: string, deletedAt?: string) => Promise<string>): void {
+    this.remoteDeleteFn = remoteDelete;
+  }
 
   setExcludedFn(isExcluded: (path: string) => boolean): void {
     this.isExcludedFn = isExcluded;
@@ -326,20 +335,22 @@ export class FileSyncService {
 
   /**
    * Move a local file to where the server now has it. A move into an excluded folder is followed too;
-   * one into another app's dot-folder trashes the local copy, since leaving it would upload it again.
-   * Returns false, changing nothing, when there is no local file to move, the target is taken, or the
-   * old path is one this device does not sync.
+   * one into another app's dot-folder, or to a path this device will not use, trashes the local copy,
+   * since leaving it would upload it again. That removal counts as a deletion made on the server
+   * (`deletedAt` is when, if known) and follows the same rules and limit.
+   * Returns false, changing nothing, when there is no local file to move, the target is taken, the
+   * old path is one this device does not sync, or the removal was not allowed.
    */
-  async applyRemoteRename(oldPath: string, newPath: string): Promise<boolean> {
+  async applyRemoteRename(oldPath: string, newPath: string, deletedAt?: string): Promise<boolean> {
     const skipped = (p: string) => isIgnoredPath(p) || this.isExcludedFn(p);
-    if (!isSafeServerPath(oldPath) || !isSafeServerPath(newPath)) {
-      console.warn(`[FileSyncService] Ignoring rename with an unsafe path: ${oldPath} -> ${newPath}`);
+    if (!isSafeServerPath(oldPath)) {
+      console.warn(`[FileSyncService] Ignoring rename from an unsafe path: ${oldPath} -> ${newPath}`);
       return false;
     }
     if (!this.renameFileFn || !this.trashFileFn || oldPath === newPath || skipped(oldPath)) return false;
 
     const file = this.vault.getAbstractFileByPath(oldPath);
-    const trash = isIgnoredPath(newPath);
+    const trash = isIgnoredPath(newPath) || !isSafeServerPath(newPath);
     if (!(file instanceof TFile) || (!trash && this.vault.getAbstractFileByPath(newPath))) return false;
 
     // Ignore both ends, or the rename would be sent back to the server.
@@ -347,7 +358,11 @@ export class FileSyncService {
     this.ignorePathFn?.(newPath);
     try {
       if (trash) {
-        await this.trashFileFn(file);
+        if (this.remoteDeleteFn) {
+          if ((await this.remoteDeleteFn(oldPath, deletedAt)) !== 'trashed') return false;
+        } else {
+          await this.trashFileFn(file);
+        }
         this.fileIds.delete(oldPath);
         this.clearSyncState(oldPath);
         return true;

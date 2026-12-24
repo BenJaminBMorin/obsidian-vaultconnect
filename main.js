@@ -6126,6 +6126,13 @@ var FileSyncService = class {
     }
     return window.btoa(binary);
   }
+  /**
+   * How to remove a local file because of something the server reported, under the rules and the
+   * limit that apply to every such removal. Resolves to 'trashed' when the file was removed.
+   */
+  setRemoteDeleteFn(remoteDelete) {
+    this.remoteDeleteFn = remoteDelete;
+  }
   setExcludedFn(isExcluded) {
     this.isExcludedFn = isExcluded;
   }
@@ -6156,28 +6163,35 @@ var FileSyncService = class {
   }
   /**
    * Move a local file to where the server now has it. A move into an excluded folder is followed too;
-   * one into another app's dot-folder trashes the local copy, since leaving it would upload it again.
-   * Returns false, changing nothing, when there is no local file to move, the target is taken, or the
-   * old path is one this device does not sync.
+   * one into another app's dot-folder, or to a path this device will not use, trashes the local copy,
+   * since leaving it would upload it again. That removal counts as a deletion made on the server
+   * (`deletedAt` is when, if known) and follows the same rules and limit.
+   * Returns false, changing nothing, when there is no local file to move, the target is taken, the
+   * old path is one this device does not sync, or the removal was not allowed.
    */
-  async applyRemoteRename(oldPath, newPath) {
+  async applyRemoteRename(oldPath, newPath, deletedAt) {
     var _a, _b;
     const skipped = (p) => isIgnoredPath(p) || this.isExcludedFn(p);
-    if (!isSafeServerPath(oldPath) || !isSafeServerPath(newPath)) {
-      console.warn(`[FileSyncService] Ignoring rename with an unsafe path: ${oldPath} -> ${newPath}`);
+    if (!isSafeServerPath(oldPath)) {
+      console.warn(`[FileSyncService] Ignoring rename from an unsafe path: ${oldPath} -> ${newPath}`);
       return false;
     }
     if (!this.renameFileFn || !this.trashFileFn || oldPath === newPath || skipped(oldPath))
       return false;
     const file = this.vault.getAbstractFileByPath(oldPath);
-    const trash = isIgnoredPath(newPath);
+    const trash = isIgnoredPath(newPath) || !isSafeServerPath(newPath);
     if (!(file instanceof import_obsidian2.TFile) || !trash && this.vault.getAbstractFileByPath(newPath))
       return false;
     (_a = this.ignorePathFn) == null ? void 0 : _a.call(this, oldPath);
     (_b = this.ignorePathFn) == null ? void 0 : _b.call(this, newPath);
     try {
       if (trash) {
-        await this.trashFileFn(file);
+        if (this.remoteDeleteFn) {
+          if (await this.remoteDeleteFn(oldPath, deletedAt) !== "trashed")
+            return false;
+        } else {
+          await this.trashFileFn(file);
+        }
         this.fileIds.delete(oldPath);
         this.clearSyncState(oldPath);
         return true;
@@ -7192,6 +7206,7 @@ var SyncService = class {
     );
     this.conflictService = conflictService || null;
     this.fileSync.setExcludedFn((path) => this.selectiveSyncService.isExcluded(path));
+    this.fileSync.setRemoteDeleteFn((path, deletedAt) => this.applyLiveRemoteDelete(path, deletedAt));
     this.fileSync.setIgnorePathCallbacks(
       (path) => this.fileWatcher.ignorePath(path),
       (path) => this.fileWatcher.unignorePath(path)
@@ -7297,11 +7312,18 @@ var SyncService = class {
    * Handle file change event
    */
   async handleFileChange(event) {
+    var _a;
     try {
       const { file, path, action, oldPath } = event;
       console.debug(`Handling file ${action}: ${path}`);
       if ((action === "create" || action === "modify") && file) {
-        await this.refreshTombstones();
+        if (!await this.refreshTombstones()) {
+          const lastSync = (_a = this.lastSyncTimestamp) == null ? void 0 : _a.getTime();
+          if (lastSync === void 0 || !(file.stat.mtime > lastSync)) {
+            console.warn(`[SyncService] Server deletions unknown \u2014 upload deferred to the next sync: ${path}`);
+            return;
+          }
+        }
         if (this.planRemoteDeletions(this.serverDeletions, [file]).length > 0) {
           const others = this.vault.getFiles().filter((f) => f.path !== path);
           if (this.shouldHoldRemoteDeletes(this.planRemoteDeletions(this.serverDeletions, [file, ...others]), false)) {
@@ -7487,7 +7509,7 @@ var SyncService = class {
         localFiles.filter((f) => !remoteFileMap.has(f.path))
       );
       const serverDeleted = new Set(deletable.map((f) => f.path));
-      const holdDeletes = this.shouldHoldRemoteDeletes(deletable, options.userStarted === true);
+      const holdDeletes = deletionsUnknown || this.shouldHoldRemoteDeletes(deletable, options.userStarted === true);
       const totalFiles = Math.max(localFiles.length, remoteFiles.length);
       let processed = 0;
       for (const localFile of localFiles) {
@@ -8478,19 +8500,23 @@ var SyncService = class {
     if (!this.vaultId || !this.lastSyncTimestamp) {
       return;
     }
+    let deletionsKnown = true;
     const [allChangedFiles, deletions] = await Promise.all([
       this.apiClient.getChangedFiles(this.vaultId, this.lastSyncTimestamp),
       this.apiClient.getDeletedFiles(this.vaultId, this.lastSyncTimestamp).catch((e) => {
         console.warn("[SyncCheck] Could not fetch server deletions:", e instanceof Error ? e.message : e);
         this.cursorPinned = true;
+        deletionsKnown = false;
         return [];
       })
     ]);
     const changedFiles = allChangedFiles.filter((f) => !this.selectiveSyncService.isExcluded(f.path));
     await this.fileSync.applyRemoteRenames(changedFiles);
     let deletedCount = 0;
-    if (deletions.length > 0) {
-      console.debug(`[SyncCheck] \u{1F5D1}\uFE0F ${deletions.length} server deletion(s) since last sync`);
+    if (deletionsKnown) {
+      if (deletions.length > 0) {
+        console.debug(`[SyncCheck] \u{1F5D1}\uFE0F ${deletions.length} server deletion(s) since last sync`);
+      }
       const livePaths = new Set(allChangedFiles.map((f) => f.path));
       const deletable = this.planRemoteDeletions(deletions, this.vault.getFiles(), livePaths);
       if (!this.shouldHoldRemoteDeletes(deletable, false)) {
@@ -16374,7 +16400,8 @@ ${data.error}`, 1e4);
     }
     try {
       const { file_path, operation, device_id, old_path } = data;
-      if (!isSafeServerPath(file_path) || old_path && !isSafeServerPath(old_path)) {
+      const renamedAway = operation === "rename" && !!old_path && isSafeServerPath(old_path);
+      if (!isSafeServerPath(file_path) && !renamedAway || old_path && !isSafeServerPath(old_path)) {
         logger.warn(`[VaultConnect] Ignoring remote change with an unsafe path: ${file_path}`);
         return;
       }
@@ -16405,7 +16432,7 @@ ${data.error}`, 1e4);
       }
       if (operation === "rename" && old_path) {
         if (this.fileSyncService) {
-          if (await this.fileSyncService.applyRemoteRename(old_path, file_path)) {
+          if (await this.fileSyncService.applyRemoteRename(old_path, file_path, data.timestamp)) {
             this.batchNotification("rename", `${old_path} \u2192 ${file_path}`);
           } else if (!this.app.vault.getAbstractFileByPath(file_path)) {
             const result = await this.fileSyncService.downloadFile(file_path);

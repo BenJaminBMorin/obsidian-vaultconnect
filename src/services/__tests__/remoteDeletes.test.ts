@@ -485,3 +485,108 @@ describe('files the server lists under an unsafe path', () => {
     expect(Notice).not.toHaveBeenCalled();
   });
 });
+
+describe('a hold on server deletions', () => {
+  const tripped = async () => {
+    const paths = many(MAX_AUTOMATIC_REMOTE_DELETES + 5);
+    const t = setup(paths);
+    warn();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(AFTER);
+    for (const path of paths) await t.live(path, DELETED_AT);
+    now.mockReturnValue(AFTER + 2 * LIVE_DELETE_WINDOW_MS);
+    return t;
+  };
+
+  it('survives a sync that could not fetch the deletions', async () => {
+    const t = await tripped();
+    t.failDeletions(new Error('HTTP 503'));
+    await t.service.smartSync();
+    await t.periodic();
+
+    t.failDeletions(null);
+    t.setDeletions([{ file_path: 'bulk', is_folder: true }]);
+    await t.periodic();
+
+    expect(t.left()).toHaveLength(5);
+    expect(t.upload).not.toHaveBeenCalled();
+  });
+
+  it('ends when a fetch that worked shows nothing waiting', async () => {
+    const t = await tripped();
+    t.files.set('later.md', Object.assign(new (TFile as any)('later.md'), { stat: { mtime: BEFORE } }));
+    expect(await t.live('later.md', DELETED_AT)).toBe('held');
+
+    await t.incremental();
+
+    expect(await t.live('later.md', DELETED_AT)).toBe('trashed');
+  });
+});
+
+describe('a local file event while the deletions cannot be fetched', () => {
+  it('defers the upload of a file not edited since the last sync', async () => {
+    const t = setup(['old.md', 'at-sync.md']);
+    t.files.get('old.md')!.stat.mtime = BEFORE - 1;
+    t.failDeletions(new Error('HTTP 503'));
+    warn();
+
+    await t.fileEvent('old.md', 'create');
+    await t.fileEvent('at-sync.md');
+
+    expect(t.enqueue).not.toHaveBeenCalled();
+    expect(t.trash).not.toHaveBeenCalled();
+  });
+
+  it('defers every upload when there has been no sync yet', async () => {
+    const t = setup(['a.md']);
+    t.files.get('a.md')!.stat.mtime = AFTER;
+    (t.service as any).lastSyncTimestamp = null;
+    t.failDeletions(new Error('HTTP 503'));
+    warn();
+
+    await t.fileEvent('a.md');
+
+    expect(t.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('still uploads a fresh edit', async () => {
+    const t = setup(['edited.md']);
+    t.files.get('edited.md')!.stat.mtime = AFTER;
+    t.failDeletions(new Error('HTTP 503'));
+    warn();
+
+    await t.fileEvent('edited.md');
+
+    expect(t.enqueue.mock.calls.map(c => c[0])).toEqual(['edited.md']);
+  });
+});
+
+describe('a file renamed on the server to a path this device does not use', () => {
+  it('is trashed under the deletion rules', async () => {
+    const t = setup(['a.md', 'b.md', 'edited.md', 'typing.md']);
+    t.files.get('edited.md')!.stat.mtime = AFTER;
+    jest.spyOn((t.service as any).fileWatcher, 'hasPendingChange').mockImplementation(p => p === 'typing.md');
+    warn();
+
+    expect(await t.fileSync.applyRemoteRename('a.md', '.trash/a.md', DELETED_AT)).toBe(true);
+    expect(await t.fileSync.applyRemoteRename('b.md', '../b.md', DELETED_AT)).toBe(true);
+    expect(await t.fileSync.applyRemoteRename('edited.md', '.ans/edited.md', DELETED_AT)).toBe(false);
+    expect(await t.fileSync.applyRemoteRename('typing.md', '.ans/typing.md')).toBe(false);
+
+    expect(t.left()).toEqual(['edited.md', 'typing.md']);
+  });
+
+  it('counts toward the limit, from live events and from a listing alike', async () => {
+    const paths = many(MAX_AUTOMATIC_REMOTE_DELETES + 2);
+    const t = setup(paths);
+    paths.forEach((path, i) => t.fileSync.setFileId(path, String(i)));
+    warn();
+
+    const last = paths[paths.length - 1];
+    const listing = paths.slice(0, -1).map((path, i) => ({ path: `.trash/${path}`, file_id: String(i) }));
+    expect(await t.fileSync.applyRemoteRenames(listing)).toBe(MAX_AUTOMATIC_REMOTE_DELETES);
+    expect(await t.fileSync.applyRemoteRename(last, `.trash/${last}`, DELETED_AT)).toBe(false);
+
+    expect(t.left()).toHaveLength(2);
+    expect(Notice).toHaveBeenCalledTimes(1);
+  });
+});

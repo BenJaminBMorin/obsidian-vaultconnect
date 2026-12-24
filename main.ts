@@ -1067,7 +1067,9 @@ export default class VaultSyncPlugin extends Plugin {
 			const { file_path, operation, device_id, old_path } = data;
 
 			// Nothing is read, written, moved or removed at a path that could leave the vault.
-			if (!isSafeServerPath(file_path) || (old_path && !isSafeServerPath(old_path))) {
+			// A rename to such a path still takes the file away from its old, usable path: handled below.
+			const renamedAway = operation === 'rename' && !!old_path && isSafeServerPath(old_path);
+			if ((!isSafeServerPath(file_path) && !renamedAway) || (old_path && !isSafeServerPath(old_path))) {
 				logger.warn(`[VaultConnect] Ignoring remote change with an unsafe path: ${file_path}`);
 				return;
 			}
@@ -1117,7 +1119,8 @@ export default class VaultSyncPlugin extends Plugin {
 			// Handle rename operation
 			if (operation === 'rename' && old_path) {
 				if (this.fileSyncService) {
-					if (await this.fileSyncService.applyRemoteRename(old_path, file_path)) {
+					// A move to a path this device does not use removes the local file, as a delete does.
+					if (await this.fileSyncService.applyRemoteRename(old_path, file_path, data.timestamp)) {
 						this.batchNotification('rename', `${old_path} → ${file_path}`);
 					} else if (!this.app.vault.getAbstractFileByPath(file_path)) {
 						// Nothing to move here, treat as create
