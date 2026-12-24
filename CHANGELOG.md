@@ -5,6 +5,17 @@ All notable changes to VaultConnect will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.48] - 2026-12-24
+
+### Fixed
+- **Deletions reported by the server can no longer empty a vault.** A deletion the server reports is now checked before it is applied: a file changed locally since its last sync is kept, paths that point outside the vault are refused, and deleted files go to the trash rather than being removed outright.
+- **Large bursts of remote deletions are held.** When the server reports more than 50 deletions at once, none are applied automatically; a notice explains what was held so it can be reviewed. The same rules apply to live events, Push all and uploads.
+- **A failed deletions check is no longer read as "nothing was deleted".** Only a server that lacks the endpoint is treated that way; any other failure stops the pass.
+
+### Known limits
+- A held burst of live rename-removals can be forgotten, in which case those files upload again.
+- A rename into an excluded folder is followed as a move.
+
 ## [1.1.44] - 2026-05-27
 
 ### Fixed
